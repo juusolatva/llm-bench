@@ -1,5 +1,6 @@
 """The --before-model command: when it runs, its output, time limit, process group and interruption."""
 
+import pathlib
 import re
 import sys
 import threading
@@ -83,16 +84,33 @@ def test_before_model_keeps_only_the_end_of_its_output():
     assert len(message) < llm_bench.BEFORE_MODEL_OUTPUT_BYTES + 200
 
 
+def process_gone(pid):
+    """Whether process pid no longer runs: it has exited and been reaped, or it's a zombie."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):  # reaped before or while reading
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] in ("Z", "X")  # the state follows the parenthesized command name
+
+
 def test_before_model_kills_background_children_when_it_exits(tmp_path):
-    marker = tmp_path / "child-survived"
-    # The child inherits the output pipe and would keep it open after the command exits.
-    child = f"import pathlib, time; time.sleep(1.5); pathlib.Path({str(marker)!r}).write_text('x')"
-    cmd = python_cmd(f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}])")
-    t0 = time.monotonic()
+    pid_file = tmp_path / "child.pid"
+    # The child inherits the output pipe and would keep it open for 30 s after the command exits. The command exits
+    # only once the child has written its pid, so the child is running by then, however slow the host.
+    child = (
+        f"import os, time; open({str(pid_file)!r} + '.tmp', 'w').write(str(os.getpid())); "
+        f"os.replace({str(pid_file)!r} + '.tmp', {str(pid_file)!r}); time.sleep(30)"
+    )
+    cmd = python_cmd(
+        f"import os, subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        f"while not os.path.exists({str(pid_file)!r}): time.sleep(0.01)"
+    )
     llm_bench.run_before_model("m/a", cmd, {}, threading.Event())
-    assert time.monotonic() - t0 < 1.5
-    time.sleep(2)
-    assert not marker.exists()
+    pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 10  # SIGKILL takes effect at once; this only allows for a busy host
+    while not process_gone(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert process_gone(pid)
 
 
 def test_before_model_not_started_after_stop(tmp_path):

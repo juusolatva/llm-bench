@@ -78,11 +78,20 @@ def test_load_failure_skips_model(mock_server, tmp_path):
     assert s.requests == []  # no task was sent
 
 
-def test_load_time_is_separate_from_task_time(mock_server, tmp_path):
-    s = mock_server(replies=[""], probe_reply=Reply(text="OK", sleep=1))
+def test_load_time_is_separate_from_task_time(mock_server, tmp_path, monkeypatch):
+    # llm_bench's clock stands still except while the model loads, which takes 100 s on it.
+    now, real_probe = [0.0], llm_bench.probe
+
+    def probe(client, content):
+        now[0] += 100
+        return real_probe(client, content)
+
+    monkeypatch.setattr(llm_bench, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    monkeypatch.setattr(llm_bench, "probe", probe)
+    s = mock_server(replies=[""])
     (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1])
-    assert row["load_seconds"] >= 1
-    assert row["seconds"] < 1
+    assert row["load_seconds"] == 100
+    assert row["seconds"] == 0
 
 
 @pytest.mark.parametrize(
