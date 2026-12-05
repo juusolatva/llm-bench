@@ -78,11 +78,26 @@ def test_load_failure_skips_model(mock_server, tmp_path):
     assert s.requests == []  # no task was sent
 
 
-def test_load_time_is_separate_from_task_time(mock_server, tmp_path):
-    s = mock_server(replies=[""], probe_reply=Reply(text="OK", sleep=1))
+def test_load_time_is_separate_from_task_time(mock_server, tmp_path, monkeypatch):
+    # llm_bench's clock moves only while waiting: 7 s for each request, plus 100 s for the load probe (which also
+    # sends one). load_seconds covers that first probe only, not the context check that follows it.
+    now, real_probe, real_chat = [0.0], llm_bench.probe, llm_bench.chat
+
+    def probe(client, content):
+        now[0] += 100
+        return real_probe(client, content)
+
+    def chat(client, payload):
+        now[0] += 7
+        return real_chat(client, payload)
+
+    monkeypatch.setattr(llm_bench, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    monkeypatch.setattr(llm_bench, "probe", probe)
+    monkeypatch.setattr(llm_bench, "chat", chat)
+    s = mock_server(replies=[""])
     (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1])
-    assert row["load_seconds"] >= 1
-    assert row["seconds"] < 1
+    assert row["load_seconds"] == 107
+    assert row["seconds"] == 7
 
 
 @pytest.mark.parametrize(
