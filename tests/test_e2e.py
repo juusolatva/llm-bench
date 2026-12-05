@@ -90,13 +90,14 @@ def test_sandbox_hides_home(tmp_path):
 
 def install_must_be_hidden(install, tmp_path):
     """Whether the sandbox must hide a Node installation root: not if it lies under a system path the sandbox
-    mounts anyway (/usr for /usr/bin/node or /usr/local/bin/node). The system paths come from sandbox_command's
+    mounts anyway (/usr for /usr/bin/node or /usr/local/bin/node). The system paths come from bwrap_command's
     binds with the toolchain mounts off, so a toolchain mount that leaks the installation can't excuse itself."""
     tools = {"bwrap": "/usr/bin/bwrap", "systemd-run": "/usr/bin/systemd-run"}
     with pytest.MonkeyPatch.context() as mp:
         for name in ("NODE_BIN", "TS_PACKAGE", "RUST_SYSROOT"):
             mp.setattr(llm_bench, name, None)
-        cmd = llm_bench.sandbox_command(tools, "llm-bench-x.service", ["true"], tmp_path, 60, None)
+        bwrap = llm_bench.bwrap_command(tools["bwrap"], ["true"], tmp_path, None)
+        cmd = llm_bench.sandbox_command(tools["systemd-run"], "llm-bench-x.service", 60, bwrap)
     args = cmd[cmd.index("/usr/bin/bwrap") : cmd.index("--")]
     exposed = [args[i + 1] for i, a in enumerate(args) if a == "--ro-bind" and args[i + 2] == args[i + 1]]
     return not any(install.is_relative_to(path) for path in exposed)

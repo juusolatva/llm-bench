@@ -1,11 +1,14 @@
+import csv
 import json
 import socket
+import sys
 import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +46,118 @@ class Reply:
     hold: float = 0  # with body: keep the connection open this long after the body (a stalled reply)
 
 
+class MockHandler(BaseHTTPRequestHandler):
+    """MockServer's request handler: self.server.mock is the MockServer."""
+
+    def log_message(self, format, *args):  # noqa: A002 -- keep the base signature
+        pass
+
+    def _send(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self):
+        api_key = self.server.mock.api_key
+        if api_key and self.headers.get("Authorization") != f"Bearer {api_key}":
+            self._send(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def _send_reply(self, reply):
+        """Answer with a scripted Reply; False if it's a plain completion text the caller must send."""
+        if reply.sleep:
+            time.sleep(reply.sleep)
+        if reply.close:  # drop the connection without answering
+            self.close_connection = True
+            return True
+        if reply.body is None:
+            return False
+        self.send_response(reply.status)
+        for name, value in (reply.headers or {}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(reply.length or len(reply.body)))
+        self.end_headers()
+        self.wfile.write(reply.body)
+        if reply.hold:
+            self.wfile.flush()
+            self.server.mock.stopping.wait(reply.hold)
+        return True
+
+    def do_GET(self):
+        mock = self.server.mock
+        mock.gets.append(self.path)
+        if not self._authorized():
+            return
+        if mock.models_reply is not None:
+            self._send_reply(mock.models_reply)
+        elif self.path == "/v1/models":
+            self._send(200, {"data": [{"id": m} for m in mock.models]})
+        else:
+            self._send(404, {})
+
+    def do_POST(self):
+        if not self._authorized():
+            return
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply = self._probe(req) if req.get("max_tokens") == 1 else self._next_reply(req)
+        if reply is not None:
+            self._answer(reply)
+
+    def _next_reply(self, req):
+        """The next scripted reply to a chat request ("" once they run out)."""
+        mock = self.server.mock
+        mock.requests.append(req)
+        return mock.replies.pop(0) if mock.replies else ""
+
+    def _probe(self, req):
+        """The scripted answer to a probe request, or None after answering it with its token count."""
+        mock = self.server.mock
+        mock.probes.append(req)
+        reply = mock.probe_reply
+        if reply is None:
+            self._send_probe_usage(req)
+            return None
+        if isinstance(reply, list):
+            reply = reply.pop(0) if len(reply) > 1 else reply[0]
+        return reply
+
+    def _send_probe_usage(self, req):
+        """Answer a probe with one prompt token per word plus 10 (see MockServer's context and reject_over)."""
+        mock = self.server.mock
+        tokens = 10 + sum(len(m["content"].split()) for m in req["messages"])
+        if mock.reject_over and tokens > mock.reject_over:
+            self._send(400, {"error": "prompt exceeds context length"})
+            return
+        if mock.context:
+            tokens = min(tokens, mock.context)
+        self._send(
+            200,
+            {
+                "choices": [{"message": {"content": "OK"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": tokens, "completion_tokens": 1},
+            },
+        )
+
+    def _answer(self, reply):
+        """Answer a chat request or probe with reply: a Reply or a completion text."""
+        if isinstance(reply, Reply):
+            if self._send_reply(reply):
+                return
+            reply = reply.text
+        self._send(
+            200,
+            {
+                "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+
+@dataclass(eq=False)
 class MockServer:
     """Minimal OpenAI-compatible server. `replies` (str or Reply) is consumed one per chat request.
 
@@ -53,118 +168,25 @@ class MockServer:
     the probes in order, the last one repeating. `models_reply` (a Reply) replaces the answer to GET /models.
     The paths of GET requests are kept in `gets`."""
 
-    def __init__(
-        self,
-        models=("test/model",),
-        replies=(),
-        api_key=None,
-        context=None,
-        reject_over=None,
-        probe_reply=None,
-        models_reply=None,
-    ):
-        self.models = list(models)
-        self.replies = list(replies)
-        self.api_key = api_key
-        self.context = context
-        self.reject_over = reject_over
-        self.probe_reply = list(probe_reply) if isinstance(probe_reply, list) else probe_reply
-        self.models_reply = models_reply
+    models: tuple | list = ("test/model",)
+    replies: tuple | list = ()
+    api_key: str | None = None
+    context: int | None = None
+    reject_over: int | None = None
+    probe_reply: Reply | list | None = None
+    models_reply: Reply | None = None
+
+    def __post_init__(self):
+        self.models = list(self.models)
+        self.replies = list(self.replies)
+        if isinstance(self.probe_reply, list):
+            self.probe_reply = list(self.probe_reply)
         self.gets = []
         self.requests = []
         self.probes = []
         self.stopping = threading.Event()  # ends held replies
-        server = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A002 -- keep the base signature
-                pass
-
-            def _send(self, status, obj):
-                body = json.dumps(obj).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _authorized(self):
-                if server.api_key and self.headers.get("Authorization") != f"Bearer {server.api_key}":
-                    self._send(401, {"error": "unauthorized"})
-                    return False
-                return True
-
-            def _send_reply(self, reply):
-                """Answer with a scripted Reply; False if it's a plain completion text the caller must send."""
-                if reply.sleep:
-                    time.sleep(reply.sleep)
-                if reply.close:  # drop the connection without answering
-                    self.close_connection = True
-                    return True
-                if reply.body is None:
-                    return False
-                self.send_response(reply.status)
-                for name, value in (reply.headers or {}).items():
-                    self.send_header(name, value)
-                self.send_header("Content-Length", str(reply.length or len(reply.body)))
-                self.end_headers()
-                self.wfile.write(reply.body)
-                if reply.hold:
-                    self.wfile.flush()
-                    server.stopping.wait(reply.hold)
-                return True
-
-            def do_GET(self):
-                server.gets.append(self.path)
-                if not self._authorized():
-                    return
-                if server.models_reply is not None:
-                    self._send_reply(server.models_reply)
-                elif self.path == "/v1/models":
-                    self._send(200, {"data": [{"id": m} for m in server.models]})
-                else:
-                    self._send(404, {})
-
-            def do_POST(self):
-                if not self._authorized():
-                    return
-                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if req.get("max_tokens") == 1:
-                    server.probes.append(req)
-                    if server.probe_reply is None:
-                        tokens = 10 + sum(len(m["content"].split()) for m in req["messages"])
-                        if server.reject_over and tokens > server.reject_over:
-                            self._send(400, {"error": "prompt exceeds context length"})
-                            return
-                        if server.context:
-                            tokens = min(tokens, server.context)
-                        self._send(
-                            200,
-                            {
-                                "choices": [{"message": {"content": "OK"}, "finish_reason": "length"}],
-                                "usage": {"prompt_tokens": tokens, "completion_tokens": 1},
-                            },
-                        )
-                        return
-                    reply = server.probe_reply
-                    if isinstance(reply, list):
-                        reply = reply.pop(0) if len(reply) > 1 else reply[0]
-                else:
-                    server.requests.append(req)
-                    reply = server.replies.pop(0) if server.replies else ""
-                if isinstance(reply, Reply):
-                    if self._send_reply(reply):
-                        return
-                    reply = reply.text
-                self._send(
-                    200,
-                    {
-                        "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                    },
-                )
-
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+        self.httpd.mock = self
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/v1"
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
@@ -226,3 +248,105 @@ def go_cache():
             )
         yield
         llm_bench.GO_CACHE = None
+
+
+def opts(**kwargs):
+    defaults = {
+        "timeout": 30,
+        "api_key": None,
+        "attempts": 1,
+        "max_tokens": 100,
+        "params": {},
+        "context_check": True,
+        "run_id": "test-run",
+        "settings_hash": "set",
+        "repeat": 1,
+        "resume": False,
+        "max_length_finishes": None,
+        "before_model": None,
+    }
+    return SimpleNamespace(**{**defaults, **kwargs})
+
+
+TASKS = [{"name": f"py_t{i}", "lang": "python", "prompt": f"task {i}", "test": "", "config": "cfg"} for i in range(5)]
+
+
+def run_endpoint(server, tmp_path, models=("test/model",), tasks=TASKS, **kwargs):
+    rows = []
+    llm_bench.run_endpoint(
+        endpoint(server, tmp_path, models), llm_bench.Run(opts(**kwargs), tasks, rows, threading.Event())
+    )
+    return rows
+
+
+def endpoint(server, tmp_path, models=("test/model",), results="results.csv"):
+    return llm_bench.Endpoint("m", server.url, list(models), tmp_path / results, tmp_path / "runs")
+
+
+def read_csv(path):
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+HOOK_CODE = """\
+import os, sys
+e = os.environ
+with open(sys.argv[1], "a") as f:
+    f.write(f"{e['LLM_BENCH_ENDPOINT']} {e['LLM_BENCH_URL']} {e['LLM_BENCH_MODEL']}\\n")
+print("unloading", e["LLM_BENCH_MODEL"])
+sys.exit(3 if e["LLM_BENCH_MODEL"] == sys.argv[2] else 0)
+"""
+
+
+def hook(tmp_path, fail_for=""):
+    """A --before-model command that logs its environment to hook.log and fails for model fail_for."""
+    return [sys.executable, "-c", HOOK_CODE, str(tmp_path / "hook.log"), fail_for]
+
+
+def hook_log(tmp_path):
+    path = tmp_path / "hook.log"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def python_cmd(code):
+    return [sys.executable, "-c", code]
+
+
+def row(task, passed_on, **extra):
+    return {
+        "endpoint": "e",
+        "model": "m",
+        "task": task,
+        "lang": "python",
+        "passed": int(passed_on > 0),
+        "passed_on": passed_on,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "seconds": 1.0,
+        "load_seconds": 2.0,
+        "settings": "s1",
+        "config": "c1",
+        "context": "ok",
+        **extra,
+    }
+
+
+RUN1, RUN2, RUN3 = "20261101T100000.000Z", "20261101T120000Z", "20261102T090000.000Z"  # RUN2: whole seconds
+
+
+BUILTIN_TASKS = llm_bench.load_tasks([llm_bench.DEFAULT_TASKS_DIR])
+
+
+def make_task(root, lang, name, prompt="Write it.", test="echo ok\n"):
+    d = root / lang / name
+    d.mkdir(parents=True)
+    if prompt is not None:
+        (d / "prompt.md").write_text(prompt)
+    if test is not None:
+        (d / llm_bench.LANGS[lang]["test"]).write_text(test)
+    return d
+
+
+# The sandbox's command line and run_cmd's process handling, checked without bwrap or systemd (the sandbox itself
+# is checked by tests/test_e2e.py on a host that has them).
+SANDBOX_TOOLS = {"bwrap": "/usr/bin/bwrap", "systemd-run": "/usr/bin/systemd-run", "systemctl": "/usr/bin/systemctl"}
