@@ -161,29 +161,43 @@ def test_strip_think_is_linear(monkeypatch):
 
 
 def run_time(fn, arg):
-    """Seconds fn(arg) takes, with the garbage collector off as timeit runs it."""
+    """CPU seconds fn(arg) takes on this thread, so time the scheduler gives other processes doesn't count, with the
+    garbage collector off as timeit runs it."""
+    gc_was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
-        start = time.perf_counter()
+        start = time.thread_time()
         fn(arg)
-        return time.perf_counter() - start
+        return time.thread_time() - start
     finally:
-        gc.enable()
+        if gc_was_enabled:
+            gc.enable()
+
+
+def noticeable_size(fn, make_input, n):
+    """The first of n, 4n, 16n, ... at which fn(make_input(4 * n)) takes 20 ms, below which timer noise dominates,
+    or else the last at which make_input(4 * n) still fits in a reply (MAX_CONTENT_CHARS)."""
+    while len(make_input(16 * n)) <= llm_bench.MAX_CONTENT_CHARS and run_time(fn, make_input(4 * n)) < 0.02:
+        n *= 4
+    return n
 
 
 def assert_linear(fn, make_input, n=1000):
     """fn's time grows about 4x from make_input(n) to make_input(4 * n) if it's linear and 16x if it's quadratic,
-    on any host, where a time limit would depend on the host's speed and load. A few tries absorb a scheduling
-    hiccup, and a run under 20 ms passes whatever its ratio, since timer noise dominates there."""
+    on any host, where a time limit would depend on the host's speed and load. The inputs grow until the timing
+    is above noise (noticeable_size); a run that stays under 20 ms on the largest reply passes. Interrupts and cold
+    caches only ever add time, so the smaller input's time is the best of three runs and the larger input gets up
+    to three tries."""
+    n = noticeable_size(fn, make_input, n)
     small, big = make_input(n), make_input(4 * n)
-    times = []
+    small_time = min(run_time(fn, small) for _ in range(3))
+    big_times = []
     for _ in range(3):
-        times.append((run_time(fn, small), run_time(fn, big)))
-        small_time, big_time = times[-1]
-        if big_time < 0.02 or big_time < 10 * small_time:
+        big_times.append(run_time(fn, big))
+        if big_times[-1] < 0.02 or big_times[-1] < 10 * small_time:
             return
-    raise AssertionError(f"time grows faster than linearly from n={n} to {4 * n}: {times}")
+    raise AssertionError(f"time grows faster than linearly from n={n} ({small_time:.3f}s) to {4 * n}: {big_times}")
 
 
 # Degenerate replies (runs of backticks, unclosed, glued and long fences, many tags) as functions of a size n.
