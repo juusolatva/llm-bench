@@ -365,12 +365,7 @@ def _load_task(taskdir, lang, seen):
     """Read one task directory into a task dict and record its name in seen (name -> directory).
     Raises ValueError for a bad directory name, missing or empty files, or a duplicate task name."""
     spec = LANGS[lang]
-    if not TASK_DIR_RE.fullmatch(taskdir.name):
-        raise ValueError(f"{taskdir}: task directory names may contain only a-z, 0-9 and _")
-    prompt_file, test_file = taskdir / "prompt.md", taskdir / spec["test"]
-    for f in (prompt_file, test_file):
-        if not f.is_file():
-            raise ValueError(f"{taskdir}: missing {f.name}")
+    prompt_file, test_file = _task_files(taskdir, spec)
     name = f"{spec['prefix']}_{taskdir.name}"
     if name in seen:
         raise ValueError(f"duplicate task {name}: {seen[name]} and {taskdir}")
@@ -379,6 +374,18 @@ def _load_task(taskdir, lang, seen):
     if not prompt:
         raise ValueError(f"{prompt_file}: empty prompt")
     return {"name": name, "lang": lang, "prompt": prompt, "test": test_file.read_text(encoding="utf-8")}
+
+
+def _task_files(taskdir, spec):
+    """The prompt and harness files of a task directory of the language spec. Raises ValueError for a bad directory
+    name or a missing file."""
+    if not TASK_DIR_RE.fullmatch(taskdir.name):
+        raise ValueError(f"{taskdir}: task directory names may contain only a-z, 0-9 and _")
+    files = taskdir / "prompt.md", taskdir / spec["test"]
+    missing = next((f for f in files if not f.is_file()), None)
+    if missing:
+        raise ValueError(f"{taskdir}: missing {missing.name}")
+    return files
 
 
 def load_tasks(roots):
@@ -501,7 +508,7 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
     host (and a redirected POST arrives as a GET without its body anyway). Declining here, before any of
     that, leaves every 3xx to urllib's default error handler, which raises it as an HTTPError."""
 
-    def http_error_302(self, req, fp, code, msg, headers):
+    def http_error_302(self, *_):  # (req, fp, code, msg, headers): decline every redirect
         return None
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
@@ -665,7 +672,17 @@ def is_local_host(host):
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return "." not in host or host == "localhost" or host.endswith(LOCAL_DOMAINS)
+        return is_local_name(host)
+    return is_local_address(ip)
+
+
+def is_local_name(host):
+    """is_local_host for a lowercase host name without a trailing dot."""
+    return "." not in host or host == "localhost" or host.endswith(LOCAL_DOMAINS)
+
+
+def is_local_address(ip):
+    """is_local_host for an IP address; an IPv4-mapped IPv6 address counts as its IPv4 address."""
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     return ip.is_loopback or ip.is_private or ip.is_link_local or ip in SHARED_ADDRESS_SPACE
@@ -703,17 +720,27 @@ def http_json(url, payload=None, timeout=60, api_key=None):
     except urllib.error.HTTPError as e:
         if not 300 <= e.code < 400:
             raise
-        # Raise a redirect without its body: the server's body (often a short HTML page) would replace the
-        # reason in chat()'s log, and a stalled one would hold it until the timeout.
-        e.close()
-        location = e.headers.get("Location")
-        if location:
-            with contextlib.suppress(ValueError):  # malformed (e.g. "http://[bad"): report it as sent
-                location = urllib.parse.urljoin(url, location)
-        target = f"redirect to {location[:200]!r}" if location else "redirect"
-        raise urllib.error.HTTPError(
-            url, e.code, f"{e.reason}; {target} not followed (use the final URL as the endpoint)", e.headers, None
-        ) from None
+        raise redirect_error(url, e) from None
+    return decode_json(url, body)
+
+
+def redirect_error(url, e):
+    """The HTTPError to raise for the redirect e from url, which is never followed. It's raised without the server's
+    body (often a short HTML page), which would replace the reason in chat()'s log, and a stalled one would hold it
+    until the timeout."""
+    e.close()
+    location = e.headers.get("Location")
+    if location:
+        with contextlib.suppress(ValueError):  # malformed (e.g. "http://[bad"): report it as sent
+            location = urllib.parse.urljoin(url, location)
+    target = f"redirect to {location[:200]!r}" if location else "redirect"
+    return urllib.error.HTTPError(
+        url, e.code, f"{e.reason}; {target} not followed (use the final URL as the endpoint)", e.headers, None
+    )
+
+
+def decode_json(url, body):
+    """The decoded JSON reply body from url. Raises ValueError if it exceeds MAX_RESPONSE_BYTES or isn't JSON."""
     if len(body) > MAX_RESPONSE_BYTES:
         raise ValueError(f"response from {url} exceeds {MAX_RESPONSE_BYTES} bytes")
     try:
@@ -759,26 +786,37 @@ def parse_endpoint(spec):
     name, sep, url = spec.partition("=")
     if not sep or re.search(r"[:?]", name):
         name, url = "", spec
-    if "://" not in url:
-        url = "http://" + url
-    parts = urllib.parse.urlsplit(url)
-    error = f"invalid endpoint {spec!r}: expected [NAME=]http(s)://HOST[:PORT][/PATH]"
-    try:
-        parts.port  # noqa: B018 -- raises ValueError for a port that isn't a number from 0 to 65535
-    except ValueError:
-        raise ValueError(error) from None
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError(error)
-    if parts.username is not None or parts.password is not None:  # the message leaves them out too
-        raise ValueError(
-            f"invalid endpoint for {parts.hostname}: credentials in the URL (USER:PASSWORD@) would appear in the log "
-            "and the output files; give an API key with LLM_BENCH_API_KEY or --api-key instead"
-        )
+    parts = endpoint_url_parts(spec, url)
     path = parts.path.rstrip("/") or "/v1"
     base = urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
     if not name:
         name = parts.hostname if parts.port is None else f"{parts.hostname}_{parts.port}"
     return safe_name(name), base
+
+
+def endpoint_url_parts(spec, url):
+    """The parts (urlsplit) of the URL of the endpoint argument spec, http:// added without a scheme. Raises
+    ValueError for a URL that isn't http(s) with a host and a valid port, or that holds credentials."""
+    if "://" not in url:
+        url = "http://" + url
+    parts = urllib.parse.urlsplit(url)
+    if not is_http_url(parts):
+        raise ValueError(f"invalid endpoint {spec!r}: expected [NAME=]http(s)://HOST[:PORT][/PATH]")
+    if parts.username is not None or parts.password is not None:  # the message leaves them out too
+        raise ValueError(
+            f"invalid endpoint for {parts.hostname}: credentials in the URL (USER:PASSWORD@) would appear in the log "
+            "and the output files; give an API key with LLM_BENCH_API_KEY or --api-key instead"
+        )
+    return parts
+
+
+def is_http_url(parts):
+    """Whether URL parts (urlsplit) are an http(s) URL with a host and, if it has one, a valid port."""
+    try:
+        parts.port  # noqa: B018 -- raises ValueError for a port that isn't a number from 0 to 65535
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
 def _code_blocks(text):
@@ -789,10 +827,7 @@ def _code_blocks(text):
     its own line closes a block): otherwise it's a code line that ends in backticks. Scanning stops at an
     unclosed block. The closing fences are found in one pass and each is looked at a bounded number of times,
     so this stays linear in the reply length."""
-    closes = []  # (start, end, length, on its own line)
-    for m in FENCE_CLOSE_RE.finditer(text):
-        own = not text[text.rfind("\n", 0, m.start()) + 1 : m.start()].strip()
-        closes.append((m.start(), m.end(), len(m.group(1)), own))
+    closes = _closing_fences(text)
     starts = [c[0] for c in closes]
     longest_after = [0] * (len(closes) + 1)  # longest closing fence at or after each index
     for i in range(len(closes) - 1, -1, -1):
@@ -803,17 +838,36 @@ def _code_blocks(text):
         i = bisect.bisect_left(starts, opening.end())
         if longest_after[i] < len(fence):
             break
-        while closes[i][2] < len(fence):  # shorter fences inside the block are code
-            i += 1
-        if not closes[i][3]:
-            i = _own_line_close(text, closes, i, len(fence))
-        code_end, end, _, _ = closes[i]
-        line_start = text.rfind("\n", 0, code_end) + 1
-        if line_start >= opening.end() and not text[line_start:code_end].strip():
-            code_end = line_start  # a fence on its own (possibly indented) line: the code ends before it
-        blocks.append((opening.start(), end, tag, text[opening.end() : code_end]))
+        code_end, end, _, _ = closes[_block_close(text, closes, i, len(fence))]
+        blocks.append((opening.start(), end, tag, text[opening.end() : _code_end(text, opening.end(), code_end)]))
         pos = end
     return blocks
+
+
+def _closing_fences(text):
+    """The closing fences (FENCE_CLOSE_RE) as (start, end, length, on its own line), in reply order."""
+    closes = []
+    for m in FENCE_CLOSE_RE.finditer(text):
+        own = not text[text.rfind("\n", 0, m.start()) + 1 : m.start()].strip()
+        closes.append((m.start(), m.end(), len(m.group(1)), own))
+    return closes
+
+
+def _block_close(text, closes, i, fence):
+    """The index of the closing fence that ends a block whose opening fence is fence backticks long, when closes[i] is
+    the first closing fence after the opening one and one at least that long follows."""
+    while closes[i][2] < fence:  # shorter fences inside the block are code
+        i += 1
+    return i if closes[i][3] else _own_line_close(text, closes, i, fence)
+
+
+def _code_end(text, code_start, close_start):
+    """Where a block's code ends: at its closing fence, or before the fence's line if the fence is on its own
+    (possibly indented) line."""
+    line_start = text.rfind("\n", 0, close_start) + 1
+    if line_start >= code_start and not text[line_start:close_start].strip():
+        return line_start
+    return close_start
 
 
 def _own_line_close(text, closes, i, fence):
@@ -880,7 +934,13 @@ def strip_think(text):
     Tags inside fenced code blocks are part of the code, and an unpaired <think> later in the reply is text.
     [THINK] and [/THINK] outside code count as <think> and </think> (OTHER_THINK_TAGS).
     CRLF line endings become LF first (the fence patterns and the build tools, bash especially, expect LF)."""
-    text = _as_think_tags(text.replace("\r\n", "\n"))
+    text = _without_think_pairs(_as_think_tags(text.replace("\r\n", "\n")))
+    text = text[_answer_start(text) :]
+    return "" if text.lstrip().startswith("<think>") else text
+
+
+def _without_think_pairs(text):
+    """text without its <think>...</think> pairs outside fenced code."""
     # Search only up to the last </think>: an unclosed <think> after it would make each match attempt scan
     # to the end of the reply (quadratic in replies full of <think>).
     last_close = text.rfind(THINK_CLOSE)
@@ -891,18 +951,36 @@ def strip_think(text):
         if m.start() in outside:  # pairs inside code stay in place
             pieces.append(text[end : m.start()])
             end = m.end()
-    text = "".join(pieces) + text[end:]
+    return "".join(pieces) + text[end:]
+
+
+def _answer_start(text):
+    """Where the answer starts in a reply without <think> pairs: after the unpaired </think> that ends reasoning
+    whose opening tag the server dropped (see strip_think), or 0."""
     blocks = _code_blocks(text)
     closes = _outside_code(blocks, [m.start() for m in re.finditer(THINK_CLOSE, text)])
+    end = _close_in_open_fence(text, blocks, closes)
+    if end is None:
+        end = _reasoning_close(blocks, closes)
+    return 0 if end is None else end + len(THINK_CLOSE)
+
+
+def _reasoning_close(blocks, closes):
+    """Of the </think> outside code (closes), the one that ends reasoning: the last one followed by a code block, or
+    the first one in a reply without code blocks; None if there is none."""
     followed = [c for c in closes if blocks and blocks[-1][0] > c]
+    if followed:
+        return followed[-1]
+    return closes[0] if closes and not blocks else None
+
+
+def _close_in_open_fence(text, blocks, closes):
+    """The position of the reply's last </think> if it's inside a block only because the reasoning before it left a
+    fence open (_closes_open_fence), else None. closes are the </think> outside code."""
     last = text.rfind(THINK_CLOSE)
-    if last >= 0 and last not in closes and _closes_open_fence(text, blocks, last):
-        text = text[last + len(THINK_CLOSE) :]
-    elif followed:
-        text = text[followed[-1] + len(THINK_CLOSE) :]
-    elif closes and not blocks:
-        text = text[closes[0] + len(THINK_CLOSE) :]
-    return "" if text.lstrip().startswith("<think>") else text
+    if last < 0 or last in closes:
+        return None
+    return last if _closes_open_fence(text, blocks, last) else None
 
 
 def extract_code(text, lang=None):
@@ -1010,7 +1088,7 @@ def stop_active_units():
         time.sleep(0.2)
 
 
-# Host directories every sandbox sees read-only (sandbox_command), so the only places a system tool may live.
+# Host directories every sandbox sees read-only (bwrap_command), so the only places a system tool may live.
 SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives")
 
 
@@ -1030,33 +1108,63 @@ def sandbox_path_dirs():
     return list(dict.fromkeys([*system_path, "/usr/bin", "/bin"]))
 
 
-def sandbox_command(tools, unit, cmd, cwd, timeout, go_cache_rw):
-    """The command line that runs cmd in a bwrap sandbox inside the bounded systemd unit `unit` (see run_cmd).
-    tools maps "bwrap" and "systemd-run" to their paths."""
-    sandbox = [
-        tools["bwrap"],
-        "--unshare-all",
-        "--unshare-user",
-        "--disable-userns",
-        "--die-with-parent",
-        "--new-session",
-        "--cap-drop",
-        "ALL",
-        "--clearenv",
+# bwrap options that isolate the sandbox: new namespaces (no network), no capabilities, an empty environment.
+BWRAP_ISOLATION = (
+    "--unshare-all",
+    "--unshare-user",
+    "--disable-userns",
+    "--die-with-parent",
+    "--new-session",
+    "--cap-drop",
+    "ALL",
+    "--clearenv",
+)
+
+
+def bwrap_command(bwrap, cmd, cwd, go_cache_rw):
+    """The bwrap command line (bwrap is its path) that runs cmd in an isolated sandbox, with a private copy of cwd as
+    its working directory (see run_cmd)."""
+    go_cache = go_cache_mount(go_cache_rw)
+    return [
+        bwrap,
+        *BWRAP_ISOLATION,
+        *system_mounts(),
+        *toolchain_mounts(),
+        *work_mounts(cwd),
+        *go_cache,
+        *(arg for key, value in sandbox_env(bool(go_cache)).items() for arg in ("--setenv", key, value)),
+        # Copy inputs into private tmpfs. Generated files never reach parent reports,
+        # including symlinks named response.md/log.txt or compiler-created artifacts.
+        "--",
+        BASH,
+        "-ec",
+        'cp -a /input/. /work/\nexec "$@"',
+        "sandbox",
+        *cmd,
     ]
-    # Expose runtime/toolchain files, not all of /etc, /home, /run or the host root.
+
+
+def system_mounts():
+    """Read-only mounts of the runtime and system toolchain files, not all of /etc, /home, /run or the host root."""
+    mounts = []
     for path in SANDBOX_SYSTEM_DIRS:
         if Path(path).exists():
-            sandbox += ["--ro-bind", path, path]
+            mounts += ["--ro-bind", path, path]
     if Path(LD_SO_CACHE).is_file():
-        sandbox += ["--ro-bind", LD_SO_CACHE, LD_SO_CACHE]
+        mounts += ["--ro-bind", LD_SO_CACHE, LD_SO_CACHE]
+    return mounts
+
+
+def toolchain_mounts():
+    """Read-only mounts of the toolchains outside the system directories that check_toolchains resolved: the Rust
+    sysroot, and for Node and TypeScript the binary and the package only, with tsc next to node."""
+    mounts = []
     if RUST_SYSROOT is not None:
-        sandbox += ["--ro-bind", str(RUST_SYSROOT), "/opt/rust"]
-    # Node and TypeScript: the binary and the package only (see check_toolchains), with tsc next to node.
+        mounts += ["--ro-bind", str(RUST_SYSROOT), "/opt/rust"]
     if NODE_BIN is not None:
-        sandbox += ["--ro-bind", str(NODE_BIN), "/opt/node/bin/node"]
+        mounts += ["--ro-bind", str(NODE_BIN), "/opt/node/bin/node"]
     if TS_PACKAGE is not None:
-        sandbox += [
+        mounts += [
             "--ro-bind",
             str(TS_PACKAGE),
             "/opt/typescript",
@@ -1064,7 +1172,12 @@ def sandbox_command(tools, unit, cmd, cwd, timeout, go_cache_rw):
             "/opt/typescript/bin/tsc",
             "/opt/node/bin/tsc",
         ]
-    sandbox += [
+    return mounts
+
+
+def work_mounts(cwd):
+    """/proc, /dev, private tmpfs at /tmp and /work, and cwd read-only at /input; the sandbox starts in /work."""
+    return [
         "--proc",
         "/proc",
         "--dev",
@@ -1083,29 +1196,39 @@ def sandbox_command(tools, unit, cmd, cwd, timeout, go_cache_rw):
         "--chdir",
         "/work",
     ]
+
+
+def go_cache_mount(go_cache_rw):
+    """The Go build cache mount: go_cache_rw writable (for warming it), else GO_CACHE as an overlay whose writes go to
+    a private tmpfs, else none."""
     if go_cache_rw is not None:
-        sandbox += ["--bind", str(go_cache_rw), GO_CACHE_MOUNT]
-    elif GO_CACHE is not None:
-        sandbox += ["--overlay-src", str(GO_CACHE), "--tmp-overlay", GO_CACHE_MOUNT]
-    sandbox_path = ":".join(["/opt/rust/bin", "/opt/node/bin", *sandbox_path_dirs()])
-    for key, value in {
-        "PATH": sandbox_path,
+        return ["--bind", str(go_cache_rw), GO_CACHE_MOUNT]
+    if GO_CACHE is not None:
+        return ["--overlay-src", str(GO_CACHE), "--tmp-overlay", GO_CACHE_MOUNT]
+    return []
+
+
+def sandbox_env(go_cache_mounted):
+    """The sandbox's environment variables."""
+    return {
+        "PATH": ":".join(["/opt/rust/bin", "/opt/node/bin", *sandbox_path_dirs()]),
         "HOME": "/tmp",
         "TMPDIR": "/tmp",
         "LC_ALL": "C",
-        "GOCACHE": GO_CACHE_MOUNT if go_cache_rw is not None or GO_CACHE is not None else "/tmp/go-cache",
+        "GOCACHE": GO_CACHE_MOUNT if go_cache_mounted else "/tmp/go-cache",
         "GOPATH": "/tmp/go",
         "GOPROXY": "off",
         "GOSUMDB": "off",
         "GOTOOLCHAIN": "local",
         "GOMAXPROCS": "2",
-    }.items():
-        sandbox += ["--setenv", key, value]
-    # Copy inputs into private tmpfs. Generated files never reach parent reports,
-    # including symlinks named response.md/log.txt or compiler-created artifacts.
-    sandbox += ["--", BASH, "-ec", 'cp -a /input/. /work/\nexec "$@"', "sandbox", *cmd]
-    command = [
-        tools["systemd-run"],
+    }
+
+
+def sandbox_command(systemd_run, unit, timeout, sandbox):
+    """The command line that runs the sandbox command line (bwrap_command) inside the bounded systemd unit `unit`,
+    which systemd ends after timeout seconds (see run_cmd). systemd_run is the path of systemd-run."""
+    return [
+        systemd_run,
         "--user",
         "--quiet",
         "--wait",
@@ -1130,7 +1253,6 @@ def sandbox_command(tools, unit, cmd, cwd, timeout, go_cache_rw):
         str(SANDBOX_TASKS),
         *sandbox,
     ]
-    return command
 
 
 class OutputReader:
@@ -1206,7 +1328,7 @@ def run_cmd(cmd, cwd, timeout=None, go_cache_rw=None):
     if not all(tools.values()):
         return CmdResult(-1, "sandbox requires bwrap, systemd-run and systemctl; refusing host execution", False)
     unit = f"llm-bench-{uuid.uuid4().hex}.service"
-    command = sandbox_command(tools, unit, cmd, cwd, timeout, go_cache_rw)
+    command = sandbox_command(tools["systemd-run"], unit, timeout, bwrap_command(tools["bwrap"], cmd, cwd, go_cache_rw))
     with ACTIVE_UNITS_LOCK:  # the same lock as stop_active_units: no sandbox starts after it began
         if SANDBOXES_STOPPED.is_set():
             return CmdResult(-1, "interrupted: no new sandbox starts", False)
@@ -1348,20 +1470,11 @@ def run_task(task, code, workdir):
     fail_stage is "build" (a command before the last failed), "test" (the last command failed, or exited with
     status 0 without the final line) or "time_limit" (the sandbox was killed at CMD_TIMEOUT_S)."""
     lang = LANGS[task["lang"]]
-    if workdir.exists():
-        shutil.rmtree(workdir)
-    workdir.mkdir(parents=True)
-    (workdir / lang["sol"]).write_text(code, encoding="utf-8")
-    (workdir / lang["test"]).write_text(task["test"], encoding="utf-8")
-    for name, content in lang.get("extra", {}).items():
-        (workdir / name).write_text(content, encoding="utf-8")
+    write_fresh_dir(workdir, {lang["sol"]: code, lang["test"]: task["test"], **lang.get("extra", {})})
     rendered = [shlex.join(cmd) for cmd in lang["cmds"]]
-    script = []
-    for r in rendered:
-        script += ["printf '%s\\n' " + shlex.quote(f"$ {r}"), r]
     # Build and execute in one sandbox so private compiler outputs persist only
     # for this attempt. Parent-owned source/transcript files are read-only inputs.
-    rc, out, timed_out = run_cmd([BASH, "-ec", "\n".join(script)], workdir)
+    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered)], workdir)
     if lang.get("strip_ansi"):
         out = ANSI_RE.sub("", out)
     if rc == 0:
@@ -1369,17 +1482,32 @@ def run_task(task, code, workdir):
             return True, f"{out}\n[exit {rc}]", None, None, None
         out += "\n" + EARLY_EXIT_NOTE.format(final_line=lang["final_line"])
         return False, f"{out}\n[exit {rc}]", "test", rendered[-1], command_output(out, rendered[-1])
-    run_log = f"{out}\n[exit {rc}]"
-    # The failing command is the last one whose "$ cmd" marker appears in the output.
+    stage, index = failed_step(out, rendered, timed_out)
+    return False, f"{out}\n[exit {rc}]", stage, rendered[index], command_output(out, rendered[index])
+
+
+def write_fresh_dir(directory, files):
+    """Replace directory (and everything in it) with a new one holding files (name -> text)."""
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True)
+    for name, content in files.items():
+        (directory / name).write_text(content, encoding="utf-8")
+
+
+def echoing_script(rendered):
+    """A bash script that runs the rendered commands in order, printing "$ <command>" before each one."""
+    return "\n".join(line for r in rendered for line in ("printf '%s\\n' " + shlex.quote(f"$ {r}"), r))
+
+
+def failed_step(out, rendered, timed_out):
+    """(fail stage, index of the failing command in rendered) for a failed run with output out (see run_task). The
+    failing command is the last one whose "$ cmd" marker appears in the output."""
     markers = {f"$ {r}": i for i, r in enumerate(rendered)}
     index = max((markers[line] for line in out.splitlines() if line in markers), default=0)
     if timed_out:
-        stage = "time_limit"
-    elif index == len(rendered) - 1:
-        stage = "test"
-    else:
-        stage = "build"
-    return False, run_log, stage, rendered[index], command_output(out, rendered[index])
+        return "time_limit", index
+    return ("test" if index == len(rendered) - 1 else "build"), index
 
 
 def command_output(out, command):
@@ -1452,16 +1580,28 @@ def resolve_ts_package():
     """The directory of the typescript package whose bin/tsc is the `tsc` on the host PATH (symlinks followed)."""
     tsc = Path(shutil.which("tsc")).resolve(strict=True)
     package = tsc.parent.parent
-    try:
-        meta = json.loads((package / "package.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = None
-    if tsc.name != "tsc" or tsc.parent.name != "bin" or not isinstance(meta, dict) or meta.get("name") != "typescript":
+    meta = package_meta(package)
+    in_bin = tsc.name == "tsc" and tsc.parent.name == "bin"
+    if not in_bin or meta.get("name") != "typescript":
         raise ValueError(
             f"tsc at {tsc} isn't inside a typescript package; put a real tsc first on PATH "
             "(wrappers such as Volta, asdf or pnpm shims aren't supported)"
         )
-    version = str(meta.get("version", ""))
+    check_ts_version(str(meta.get("version", "")), package)
+    return package
+
+
+def package_meta(package):
+    """The package.json object of an npm package directory, or {} if it can't be read or isn't an object."""
+    try:
+        meta = json.loads((package / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def check_ts_version(version, package):
+    """Raise ValueError unless version (of the typescript package at package) is from TS_MIN to TS_MAX_MAJOR.x."""
     parsed = version_tuple(version)
     if parsed[:2] < TS_MIN:
         raise ValueError(f"TypeScript {version} at {package} is too old (need {TS_MIN[0]}.{TS_MIN[1]}+)")
@@ -1471,7 +1611,6 @@ def resolve_ts_package():
             f"{TS_MAX_MAJOR}.x; its native compiler lives outside the typescript package): "
             f"npm install -g typescript@{TS_MAX_MAJOR}"
         )
-    return package
 
 
 def check_asm_target(langs):
@@ -1527,24 +1666,32 @@ def check_tools_found(needed):
         )
 
 
+def needed_tools(langs):
+    """The commands the languages' builds and tests run (not the ./programs they build) and the tools they use."""
+    needed = {cmd[0] for lang in langs for cmd in LANGS[lang]["cmds"] if not cmd[0].startswith("./")}
+    return needed | {tool for lang in langs for tool in LANGS[lang].get("tools", ())}
+
+
+def resolved_or_exit(resolve, failure):
+    """resolve()'s result; exits with failure and the error if it raises OSError, ValueError or SubprocessError."""
+    try:
+        return resolve()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"{failure}: {exc}")
+
+
 def check_toolchains(tasks):
     """Verify the toolchains needed by the selected tasks only."""
     global RUST_SYSROOT, NODE_BIN, TS_PACKAGE
     langs = {t["lang"] for t in tasks}
-    needed = {cmd[0] for lang in langs for cmd in LANGS[lang]["cmds"] if not cmd[0].startswith("./")}
-    needed |= {tool for lang in langs for tool in LANGS[lang].get("tools", ())}
-    check_tools_found(needed)
+    check_tools_found(needed_tools(langs))
     check_asm_target(langs)
     if "rust" in langs:
-        try:
-            RUST_SYSROOT = resolve_rust_sysroot()
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            sys.exit(f"cannot resolve isolated Rust toolchain: {exc}")
+        RUST_SYSROOT = resolved_or_exit(resolve_rust_sysroot, "cannot resolve isolated Rust toolchain")
     if "ts" in langs:
-        try:
-            NODE_BIN, TS_PACKAGE = resolve_node_bin(), resolve_ts_package()
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            sys.exit(f"cannot use the TypeScript toolchain: {exc}")
+        NODE_BIN, TS_PACKAGE = resolved_or_exit(
+            lambda: (resolve_node_bin(), resolve_ts_package()), "cannot use the TypeScript toolchain"
+        )
 
 
 class ServerDown(Exception):
@@ -1584,36 +1731,56 @@ def http_error_detail(e):
         return ""
 
 
-def connection_lost(label, base, opts, e, delay, stop):
+class ModelClient(NamedTuple):
+    """Where one model's requests go and how: the label its log lines start with, the endpoint's base URL, the
+    model ID, the run options (timeout, API key, request parameters, ...) and the event Ctrl-C sets."""
+
+    label: str
+    base: str
+    model: str
+    opts: object
+    stop: threading.Event
+
+
+def connection_lost(client, e, delay):
     """Handle a refused, reset or dropped connection. Returns True if the server still answers (so the model
     process, not the server, died); otherwise waits delay seconds for the server to come back and returns False.
     Raises ServerDown when no retry is left (delay is None), Interrupted if the run is interrupted while waiting."""
-    if server_reachable(base, opts.api_key):
-        log(f"{label}: connection lost ({e}), server still reachable", err=True)
+    if server_reachable(client.base, client.opts.api_key):
+        log(f"{client.label}: connection lost ({e}), server still reachable", err=True)
         return True
     if delay is None:
         raise ServerDown(str(e)) from e
-    log(f"{label}: server unreachable ({e}); retrying in {delay}s", err=True)
-    if stop.wait(delay):
+    log(f"{client.label}: server unreachable ({e}); retrying in {delay}s", err=True)
+    if client.stop.wait(delay):
         raise Interrupted from None
     return False
+
+
+def checked_type(value, kind, name):
+    """value, after raising TypeError (naming it name) if it isn't an instance of kind."""
+    if not isinstance(value, kind):
+        raise TypeError(f"{name} is {type(value).__name__}")
+    return value
+
+
+def reply_fields(resp):
+    """The text, finish reason and usage of a decoded chat completion reply. Raises KeyError, IndexError, TypeError
+    or AttributeError if it doesn't have the expected shape."""
+    choice = resp["choices"][0]
+    text = checked_type(choice["message"].get("content") or "", str, "content")
+    usage = checked_type(resp.get("usage") or {}, dict, "usage")
+    finish = choice.get("finish_reason")
+    if finish is not None and not valid_label(finish, MAX_FINISH_REASON_CHARS):
+        raise TypeError(f"finish_reason isn't a printable string of at most {MAX_FINISH_REASON_CHARS} characters")
+    return text, finish, valid_counts(usage)
 
 
 def parse_reply(label, resp, seconds):
     """chat()'s result for a decoded chat completion reply: its text, finish reason and usage, or "bad_response"
     if it doesn't have the expected shape."""
     try:
-        choice = resp["choices"][0]
-        text = choice["message"].get("content") or ""
-        if not isinstance(text, str):
-            raise TypeError(f"content is {type(text).__name__}")
-        usage = resp.get("usage") or {}
-        if not isinstance(usage, dict):
-            raise TypeError(f"usage is {type(usage).__name__}")
-        usage = valid_counts(usage)
-        finish = choice.get("finish_reason")
-        if finish is not None and not valid_label(finish, MAX_FINISH_REASON_CHARS):
-            raise TypeError(f"finish_reason isn't a printable string of at most {MAX_FINISH_REASON_CHARS} characters")
+        text, finish, usage = reply_fields(resp)
     except (KeyError, IndexError, TypeError, AttributeError) as e:
         log(f"{label}: bad response: {type(e).__name__}: {e}: {json.dumps(resp)[:300]}", err=True)
         return "", None, {}, "bad_response", seconds
@@ -1622,27 +1789,28 @@ def parse_reply(label, resp, seconds):
     return text, finish, usage, None, seconds
 
 
-def chat(label, base, payload, opts, stop):
-    """POST one chat completion. Returns (text, finish_reason, usage, error, seconds); seconds is the duration of
-    the last HTTP request alone, without the waits for an unreachable server.
+def chat(client, payload):
+    """POST one chat completion for client (a ModelClient). Returns (text, finish_reason, usage, error, seconds);
+    seconds is the duration of the last HTTP request alone, without the waits for an unreachable server.
     error is None for a usable reply; otherwise it is the row's finish_reason for a failure that is the
     model's (or its loader's) problem rather than the server's: "timeout", "http_<code>", "bad_response"
     or "disconnected". If the server itself is unreachable, wait and retry the same request; raise
     ServerDown when it stays down, Interrupted if the run is interrupted while waiting or during the request:
     Ctrl-C may also have stopped a server started from the same terminal, so an error then says nothing about
     the model, and a row written after Ctrl-C could land after the summary."""
-    result = send_chat(label, base, payload, opts, stop)
-    if stop.is_set():
+    result = send_chat(client, payload)
+    if client.stop.is_set():
         raise Interrupted
     return result
 
 
-def send_chat(label, base, payload, opts, stop):
+def send_chat(client, payload):
     """chat() without the final check for Ctrl-C."""
+    label, opts = client.label, client.opts
     for delay in (*SERVER_RETRY_DELAYS_S, None):
         t0 = time.monotonic()
         try:
-            resp = http_json(f"{base}/chat/completions", payload, timeout=opts.timeout, api_key=opts.api_key)
+            resp = http_json(f"{client.base}/chat/completions", payload, timeout=opts.timeout, api_key=opts.api_key)
         except urllib.error.HTTPError as e:  # the server answered: model failed to load, crashed, prompt too long
             with e:  # closes the connection whatever happens to the exception
                 log(f"{label}: HTTP {e.code}: {http_error_detail(e) or e.reason}", err=True)
@@ -1651,7 +1819,7 @@ def send_chat(label, base, payload, opts, stop):
             log(f"{label}: no reply within {opts.timeout}s", err=True)
             return "", None, {}, "timeout", time.monotonic() - t0
         except (OSError, http.client.HTTPException) as e:
-            if connection_lost(label, base, opts, e, delay, stop):
+            if connection_lost(client, e, delay):
                 return "", None, {}, "disconnected", time.monotonic() - t0
             continue
         except ValueError as e:  # invalid JSON, truncated body or a reply over MAX_RESPONSE_BYTES
@@ -1708,52 +1876,75 @@ def check_reply(task, text, adir):
     return passed, stage, fail_cmd, fail_out
 
 
-def run_one_task(label, base, model, task, taskdir, opts, stop):
-    """Run one trial: all attempts of one task. Returns the result fields of its CSV row."""
-    if taskdir.exists():
-        shutil.rmtree(taskdir)
-    messages = [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": task["prompt"]},
-    ]
-    result = skipped_result(None, None)
-    reasoning_complete = True
-    for attempt in range(1, opts.attempts + 1):
-        if stop.is_set():
+class Trial:
+    """One trial: all attempts of one task for the model of client (a ModelClient), transcripts under taskdir."""
+
+    def __init__(self, client, task, taskdir):
+        self.client, self.task, self.taskdir = client, task, taskdir
+        self.messages = [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": task["prompt"]},
+        ]
+        self.result = skipped_result(None, None)
+        self.reasoning_complete = True  # every reply so far reported its reasoning tokens (add_usage)
+
+    def run(self):
+        """Run the attempts the trial needs. Returns the result fields of its CSV row."""
+        if self.taskdir.exists():
+            shutil.rmtree(self.taskdir)
+        for attempt in range(1, self.client.opts.attempts + 1):
+            if not self.attempt(attempt):
+                break
+        result = self.result
+        result["seconds"] = round(result["seconds"], 2)
+        result["usage_seconds"] = round(result["usage_seconds"], 4)  # 0.1 ms: fast replies don't round to 0
+        return result
+
+    def attempt(self, attempt):
+        """Send the conversation so far, then build and test the code in the reply. Returns whether another attempt
+        follows, with the failure as feedback."""
+        text = self.request(attempt)
+        if text is None:
+            return False
+        passed, stage, fail_cmd, fail_out = check_reply(self.task, text, self.taskdir / f"attempt_{attempt}")
+        if self.client.stop.is_set():  # Ctrl-C may have stopped its sandbox: the result says nothing about the solution
             raise Interrupted
-        payload = {**opts.params, "model": model, "max_tokens": opts.max_tokens, "messages": messages}
-        log(f"{label}: attempt {attempt}/{opts.attempts}, waiting for response...", err=True)
+        self.result["fail_stage"] = stage
+        if passed:
+            self.result["passed"], self.result["passed_on"] = 1, attempt
+            return False
+        if self.result["finish_reason"] == "length":  # hit max tokens: counted as failure, no retry
+            return False
+        self.messages = self.messages + [
+            {"role": "assistant", "content": strip_think(text).strip()},
+            {"role": "user", "content": feedback(stage, fail_cmd, fail_out)},
+        ]
+        return True
+
+    def request(self, attempt):
+        """Send the conversation so far and add the reply's finish reason, usage and time to the result. Returns the
+        reply's text, or None if the request failed or the reply is too long: either ends the trial."""
+        client, opts, result = self.client, self.client.opts, self.result
+        if client.stop.is_set():
+            raise Interrupted
+        payload = {**opts.params, "model": client.model, "max_tokens": opts.max_tokens, "messages": self.messages}
+        log(f"{client.label}: attempt {attempt}/{opts.attempts}, waiting for response...", err=True)
         t0 = time.monotonic()
         try:
-            text, finish, usage, error, request_seconds = chat(label, base, payload, opts, stop)
+            text, finish, usage, error, request_seconds = chat(client, payload)
         finally:
             result["seconds"] += time.monotonic() - t0  # all waiting, including for an unreachable server
         result["attempts"] = attempt
         if error:
             result["finish_reason"], result["fail_stage"] = error, "request"
-            break
+            return None
         result["finish_reason"] = finish
-        reasoning_complete = add_usage(result, usage, request_seconds, reasoning_complete)
+        self.reasoning_complete = add_usage(result, usage, request_seconds, self.reasoning_complete)
         if len(text) > MAX_CONTENT_CHARS:  # counted as failure, nothing written to disk
-            log(f"{label}: response exceeds {MAX_CONTENT_CHARS} chars", err=True)
+            log(f"{client.label}: response exceeds {MAX_CONTENT_CHARS} chars", err=True)
             result["finish_reason"], result["fail_stage"] = "oversized", "request"
-            break
-        passed, stage, fail_cmd, fail_out = check_reply(task, text, taskdir / f"attempt_{attempt}")
-        if stop.is_set():  # Ctrl-C may have stopped its sandbox: the result says nothing about the solution
-            raise Interrupted
-        result["fail_stage"] = stage
-        if passed:
-            result["passed"], result["passed_on"] = 1, attempt
-            break
-        if finish == "length":  # hit max tokens: counted as failure, no retry
-            break
-        messages = messages + [
-            {"role": "assistant", "content": strip_think(text).strip()},
-            {"role": "user", "content": feedback(stage, fail_cmd, fail_out)},
-        ]
-    result["seconds"] = round(result["seconds"], 2)
-    result["usage_seconds"] = round(result["usage_seconds"], 4)  # 0.1 ms: fast replies don't round to 0
-    return result
+            return None
+        return text
 
 
 def context_needed(opts):
@@ -1777,21 +1968,37 @@ def filler(words):
     return " ".join(rng.choice(FILLER_WORDS) for _ in range(words))
 
 
-def probe(label, base, model, content, opts, stop):
+def probe(client, content):
     """Send a one-token request (warm-up and context check); returns chat()'s (text, finish, usage, error, seconds)."""
-    payload = {**opts.params, "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": content}]}
-    return chat(label, base, payload, opts, stop)
+    payload = {
+        **client.opts.params,
+        "model": client.model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": content}],
+    }
+    return chat(client, payload)
 
 
-def check_context(label, base, model, opts, stop, base_tokens):
+CONTEXT_CHECK_PREFIX = "Reply with OK. Ignore the following text.\n\n"
+
+
+def check_context(client, base_tokens):
     """Check that the model's context holds context_needed(opts) tokens. Tokenizers differ, so first
     measure tokens per filler word, then send a prompt of the needed size and compare the prompt tokens
     the server reports. Returns "ok", "short:<reported tokens>", "rejected:<error>" or "unchecked"."""
-    need = context_needed(opts)
-    if base_tokens and base_tokens >= need:  # the short prompt alone already took that much context
+    if base_tokens and base_tokens >= context_needed(client.opts):  # the short prompt alone took that much context
         return "ok"
-    prefix = "Reply with OK. Ignore the following text.\n\n"
-    _, _, usage, error, _ = probe(label, base, model, prefix + filler(CONTEXT_CALIBRATION_WORDS), opts, stop)
+    per_word, status = tokens_per_word(client, base_tokens)
+    if status:
+        return status
+    return check_full_context(client, base_tokens, per_word)
+
+
+def tokens_per_word(client, base_tokens):
+    """The first step of check_context: (tokens per filler word, None), measured with a prompt of
+    CONTEXT_CALIBRATION_WORDS filler words, or (None, check_context's result) if that can't be measured."""
+    label, need = client.label, context_needed(client.opts)
+    _, _, usage, error, _ = probe(client, CONTEXT_CHECK_PREFIX + filler(CONTEXT_CALIBRATION_WORDS))
     sample_tokens = usage.get("prompt_tokens")
     if error and error.startswith("http_"):  # even the short calibration prompt doesn't fit
         log(
@@ -1799,12 +2006,12 @@ def check_context(label, base, model, opts, stop, base_tokens):
             f"context is far below the {need} tokens needed",
             err=True,
         )
-        return f"rejected:{error}"
-    if error or not base_tokens or not sample_tokens or sample_tokens <= base_tokens:
+        return None, f"rejected:{error}"
+    if error or not counts_grew(base_tokens, sample_tokens):
         log(
             f"{label}: warning: can't check the context size ({error or 'the server reports no token usage'})", err=True
         )
-        return "unchecked"
+        return None, "unchecked"
     per_word = (sample_tokens - base_tokens) / CONTEXT_CALIBRATION_WORDS
     counts = (
         f"the server reports {base_tokens} prompt tokens for a short prompt and {sample_tokens} with "
@@ -1817,14 +2024,26 @@ def check_context(label, base, model, opts, stop, base_tokens):
             f"long replies and retries will be cut off. Raise the server's context length",
             err=True,
         )
-        return f"short:{sample_tokens}"
+        return None, f"short:{sample_tokens}"
     if per_word > high:
         log(f"{label}: warning: can't check the context size ({counts})", err=True)
-        return "unchecked"
+        return None, "unchecked"
+    return per_word, None
+
+
+def counts_grew(base_tokens, sample_tokens):
+    """Whether the server reported prompt tokens for both the short and the calibration prompt, more for the latter."""
+    return bool(base_tokens and sample_tokens and sample_tokens > base_tokens)
+
+
+def check_full_context(client, base_tokens, per_word):
+    """The second step of check_context: send a prompt of the needed size and compare the prompt tokens the server
+    reports with the expected count."""
+    label, need = client.label, context_needed(client.opts)
     words = math.ceil((need - base_tokens) / per_word)
     expected = base_tokens + per_word * words
     log(f"{label}: checking that the context holds {need} tokens...", err=True)
-    _, _, usage, error, _ = probe(label, base, model, prefix + filler(words), opts, stop)
+    _, _, usage, error, _ = probe(client, CONTEXT_CHECK_PREFIX + filler(words))
     if error and not error.startswith("http_"):  # no answer to judge (timeout, dropped connection, bad reply)
         log(f"{label}: warning: can't check the context size (the {need}-token prompt failed: {error})", err=True)
         return "unchecked"
@@ -1853,19 +2072,19 @@ def check_context(label, base, model, opts, stop, base_tokens):
     return "ok"
 
 
-def prepare_model(label, base, model, opts, stop):
+def prepare_model(client):
     """Load the model with a tiny request, so load time isn't counted against its first task, and check its
     context size unless disabled. Returns (load_seconds, context, error)."""
-    log(f"{label}: loading...", err=True)
+    log(f"{client.label}: loading...", err=True)
     t0 = time.monotonic()
-    _, _, usage, error, _ = probe(label, base, model, "Reply with OK.", opts, stop)
+    _, _, usage, error, _ = probe(client, "Reply with OK.")
     load_seconds = round(time.monotonic() - t0, 2)
     if error:
         return load_seconds, "unchecked", error
-    log(f"{label}: first reply after {load_seconds:.1f}s", err=True)
-    if not opts.context_check:
+    log(f"{client.label}: first reply after {load_seconds:.1f}s", err=True)
+    if not client.opts.context_check:
         return load_seconds, "unchecked", None
-    return load_seconds, check_context(label, base, model, opts, stop, usage.get("prompt_tokens")), None
+    return load_seconds, check_context(client, usage.get("prompt_tokens")), None
 
 
 class BeforeModelFailed(Exception):
@@ -1936,27 +2155,17 @@ def wait_hook(proc):
     """Collect the end of the command's output until it exits or times out. Then kill whatever is left in its
     process group (background children, or everything on a timeout or Ctrl-C), reap it and close its output.
     Returns (output tail, what went wrong or None if it exited with status 0)."""
-    fd, tail, is_open = proc.stdout.fileno(), bytearray(), True
-    deadline = time.monotonic() + BEFORE_MODEL_TIMEOUT_S
-    timed_out = False
+    fd, tail = proc.stdout.fileno(), bytearray()
+    is_open, timed_out = True, False
     try:
-        while not hook_exited(proc):
-            if time.monotonic() > deadline:
-                timed_out = True
-                break
-            if is_open:
-                is_open = read_some(fd, tail, 0.1)
-            else:
-                time.sleep(0.1)
+        is_open, timed_out = read_until_exit(proc, fd, tail)
     finally:  # also after an unexpected error: nothing the command started may keep running
         kill_process_group(proc)
         with ACTIVE_HOOKS_LOCK:
             ACTIVE_HOOKS.discard(proc)
         status = proc.wait()
         try:
-            grace = time.monotonic() + BEFORE_MODEL_OUTPUT_GRACE_S  # the rest of the output, unless a process
-            while is_open and time.monotonic() < grace:  # that left the group keeps it open
-                is_open = read_some(fd, tail, max(0.0, grace - time.monotonic()))
+            read_rest(fd, tail, is_open)
         finally:
             proc.stdout.close()
     if timed_out:
@@ -1964,6 +2173,29 @@ def wait_hook(proc):
     if status < 0:
         return tail, f"killed by signal {-status}"
     return tail, f"exit status {status}" if status else None
+
+
+def read_until_exit(proc, fd, tail):
+    """Read the command's output from fd into tail (read_some) until it exits or BEFORE_MODEL_TIMEOUT_S pass.
+    Returns (whether the output is still open, whether the command timed out)."""
+    deadline = time.monotonic() + BEFORE_MODEL_TIMEOUT_S
+    is_open = True
+    while not hook_exited(proc):
+        if time.monotonic() > deadline:
+            return is_open, True
+        if is_open:
+            is_open = read_some(fd, tail, 0.1)
+        else:
+            time.sleep(0.1)
+    return is_open, False
+
+
+def read_rest(fd, tail, is_open):
+    """Read the rest of an exited command's output into tail, unless a process that left its group keeps it open:
+    then for at most BEFORE_MODEL_OUTPUT_GRACE_S."""
+    grace = time.monotonic() + BEFORE_MODEL_OUTPUT_GRACE_S
+    while is_open and time.monotonic() < grace:
+        is_open = read_some(fd, tail, max(0.0, grace - time.monotonic()))
 
 
 def run_before_model(label, cmd, env, stop):
@@ -2075,34 +2307,50 @@ def results_row(raw, where):
     row = dict(raw)
     if "endpoint" not in row and "backend" in row:
         row["endpoint"] = row.pop("backend")
+    convert_cells(row)
+    check_row_values(row, where)
+    return row
+
+
+def convert_cells(row):
+    """Convert a results row's numeric cells in place, filling in the defaults of columns it doesn't have."""
     for k in INT_FIELDS:
         row[k] = int(row.get(k) or (1 if k == "repeat" else 0))
     for k in FLOAT_FIELDS:
         row[k] = float(row.get(k) or 0)
     for k in FIELDS:
-        if row.get(k) is None:
-            row[k] = ""
+        row.setdefault(k, "")
     for k, empty in TOKEN_FIELDS.items():
         row[k] = token_count(row[k], empty)
     # Empty in rows from before the column existed; summarize falls back to an estimate for them.
-    row["usage_seconds"] = float(row["usage_seconds"]) if row.get("usage_seconds") else None
-    check_row_values(row, where)
-    return row
+    row["usage_seconds"] = float(row["usage_seconds"]) if row["usage_seconds"] else None
 
 
 def check_row_values(row, where):
     """Raise ValueError (naming where) for numbers no run writes, which would break the summary's arithmetic later:
     passed other than 0 or 1, a negative count, or seconds that are negative, infinite or NaN."""
+    check_row_counts(row, where)
+    bad = next((k for k in (*FLOAT_FIELDS, "usage_seconds") if not valid_seconds(row[k])), None)
+    if bad:
+        raise ValueError(f"{where}: {bad} is {row[bad]}, not a number of seconds")
+
+
+def check_row_counts(row, where):
+    """check_row_values for the passed, passed_on, attempts and repeat columns."""
     if row["passed"] not in (0, 1):
         raise ValueError(f"{where}: passed is {row['passed']}, not 0 or 1")
-    for k in ("passed_on", "attempts"):
-        if row[k] < 0:
-            raise ValueError(f"{where}: {k} is negative")
+    negative = next((k for k in ("passed_on", "attempts") if row[k] < 0), None)
+    if negative:
+        raise ValueError(f"{where}: {negative} is negative")
     if row["repeat"] < 1:
         raise ValueError(f"{where}: repeat is {row['repeat']}, not a round number from 1")
-    for k in (*FLOAT_FIELDS, "usage_seconds"):
-        if row[k] is not None and not (math.isfinite(row[k]) and row[k] >= 0):
-            raise ValueError(f"{where}: {k} is {row[k]}, not a number of seconds")
+
+
+def valid_seconds(value):
+    """Whether a seconds cell is empty (None) or a finite number from 0."""
+    if value is None:
+        return True
+    return math.isfinite(value) and value >= 0
 
 
 def read_results(path):
@@ -2125,18 +2373,38 @@ def is_finished(row):
     return not (finish in RETRY_FINISHES or finish.startswith("http_"))
 
 
+class Endpoint(NamedTuple):
+    """One endpoint to benchmark: its name, base URL and the models to run, its results CSV and transcript directory."""
+
+    name: str
+    base: str
+    models: list
+    results: Path
+    runs_dir: Path
+
+
+class Run(NamedTuple):
+    """What every endpoint's thread shares: the options, the tasks, the rows recorded so far and the event Ctrl-C
+    sets."""
+
+    opts: object
+    tasks: list
+    rows: list
+    stop: threading.Event
+
+
 class EndpointRun:
     """The state of one endpoint's trials: the results file writer, trial numbers and the rows recorded so far."""
 
-    def __init__(self, name, base, opts, f, out_path, runs_dir, existing, rows, stop):
-        self.name, self.base, self.opts, self.stop = name, base, opts, stop
-        self.f, self.out_path, self.runs_dir, self.rows = f, out_path, runs_dir, rows
+    def __init__(self, endpoint, run, f, existing):
+        self.endpoint, self.name, self.f = endpoint, endpoint.name, f
+        self.opts, self.tasks, self.rows, self.stop = run.opts, run.tasks, run.rows, run.stop
         self.w = csv.DictWriter(f, fieldnames=FIELDS)
         # Trial numbers (the repeat column) continue after the rows already in the file, so transcripts are
         # never overwritten.
         self.numbered = Counter((r["model"], r["task"], r["config"]) for r in existing)
         self.finished = Counter((r["model"], r["task"], r["config"]) for r in existing if is_finished(r))
-        self.params = json.dumps(opts.params, sort_keys=True, separators=(",", ":"))
+        self.params = json.dumps(self.opts.params, sort_keys=True, separators=(",", ":"))
 
     def record(self, model, task, result, model_info):
         """Number the trial, then append its row to the results file and to rows."""
@@ -2160,96 +2428,113 @@ class EndpointRun:
         self.f.flush()
         log(str(row))
 
-    def skip_rest(self, model, todo, why, finish_reason, fail_stage, model_info):
-        """Record the model's remaining trials as skipped with the given finish reason and fail stage."""
+    def skip_rest(self, model, todo, reason, model_info):
+        """Record the model's remaining trials as skipped; reason is (why, finish reason, fail stage)."""
+        why, finish_reason, fail_stage = reason
         log(f"{self.name}/{model}: {why}; skipping its remaining {len(todo)} trial(s)", err=True)
         for task in todo:
             self.record(model, task, skipped_result(finish_reason, fail_stage), model_info)
 
-    def todo(self, model, tasks):
+    def todo(self, model):
         """The model's trials to run, in round-major order: one round (a trial of every task) finishes before
         the next one starts. With --resume, trials already finished in the results file are left out."""
         opts = self.opts
         return [
             task
             for rep in range(opts.repeat)
-            for task in tasks
+            for task in self.tasks
             if not opts.resume or self.finished[(model, task["name"], task["config"])] <= rep
         ]
 
-    def run_model(self, model, model_dir, tasks):
-        """Load the model and run its remaining trials, stopping early after too many request errors in a row
-        or replies that hit --max-tokens."""
-        name, opts = self.name, self.opts
-        todo, total = self.todo(model, tasks), opts.repeat * len(tasks)
-        if not todo:
-            log(f"{name}/{model}: all {total} trial(s) already in {self.out_path}; skipping", err=True)
-            return
-        if len(todo) < total:
-            log(f"{name}/{model}: resuming, {len(todo)} of {total} trial(s) to go", err=True)
-        if opts.before_model:
-            env = {"LLM_BENCH_ENDPOINT": name, "LLM_BENCH_URL": self.base, "LLM_BENCH_MODEL": model}
-            run_before_model(f"{name}/{model}", opts.before_model, env, self.stop)
-        load_seconds, context, error = prepare_model(f"{name}/{model}", self.base, model, opts, self.stop)
-        model_info = {"load_seconds": load_seconds, "context": context}
-        if error:
-            self.skip_rest(model, todo, f"loading failed ({error})", error, "load", model_info)
-            return
-        model_errors = 0  # consecutive trials that ended in a request error
-        length_finishes = 0  # trials whose last reply hit --max-tokens
-        for i, task in enumerate(todo):
-            if model_errors >= MAX_MODEL_ERRORS:
-                self.skip_rest(
-                    model, todo[i:], f"{model_errors} request errors in a row", "skipped", "request", model_info
-                )
-                return
-            if opts.max_length_finishes and length_finishes >= opts.max_length_finishes:
-                self.skip_rest(
-                    model, todo[i:], f"{length_finishes} replies hit --max-tokens", "skipped", "budget", model_info
-                )
-                return
-            result = self.run_trial(model, model_dir, task)
-            model_errors = model_errors + 1 if is_model_error(result["finish_reason"]) else 0
-            length_finishes += result["finish_reason"] == "length"
-            self.record(model, task, result, model_info)
-
-    def run_trial(self, model, model_dir, task):
-        """Run one trial of task, keeping its transcript under the trial's own directory."""
-        repeat = self.numbered[(model, task["name"], task["config"])] + 1
-        label = f"{self.name}/{model}/{task['name']}" + (f"#{repeat}" if self.opts.repeat > 1 else "")
-        # Trial numbers restart for each config, so it's part of the path: no trial can replace the transcript
-        # of another config's trial.
-        taskdir = self.runs_dir / model_dir / task["name"] / task["config"] / f"repeat_{repeat}"
-        return run_one_task(label, self.base, model, task, taskdir, self.opts, self.stop)
-
-
-def run_endpoint(name, base, models, tasks, opts, out_path, runs_dir, rows, stop):
-    """Run opts.repeat rounds of trials for each model of one endpoint (with opts.resume, only the trials not
-    yet finished in out_path). Appends each row to out_path (and to rows) as it completes."""
-    existing = []
-    if out_path.exists() and out_path.stat().st_size > 0:
-        existing = [r for r in read_results(out_path) if r["endpoint"] == name]
-    new_file = not existing and (not out_path.exists() or out_path.stat().st_size == 0)
-    # Rows are written as they complete, so an aborted run keeps every finished trial.
-    with open(out_path, "a", newline="", encoding="utf-8") as f:
-        run = EndpointRun(name, base, opts, f, out_path, runs_dir, existing, rows, stop)
-        if new_file:
-            run.w.writeheader()
-            f.flush()
-        dirs = model_dirs(models)
+    def run_models(self):
+        """Run every model's trials. A server that stays unreachable, a failed --before-model command or Ctrl-C
+        stops the endpoint."""
+        dirs = model_dirs(self.endpoint.models)
         try:
-            for model in models:
-                run.run_model(model, dirs[model], tasks)
+            for model in self.endpoint.models:
+                self.run_model(model, dirs[model])
         except ServerDown as e:
-            log(f"{name}: server unreachable ({e}); stopping this endpoint", err=True)
+            log(f"{self.name}: server unreachable ({e}); stopping this endpoint", err=True)
         except BeforeModelFailed as e:
             log(
-                f"{e}\n{name}: stopping this endpoint; the trials it didn't run have no rows, so --resume runs "
+                f"{e}\n{self.name}: stopping this endpoint; the trials it didn't run have no rows, so --resume runs "
                 "them once the command works",
                 err=True,
             )
         except Interrupted:
             pass
+
+    def run_model(self, model, model_dir):
+        """Load the model and run its remaining trials."""
+        name, opts = self.name, self.opts
+        todo, total = self.todo(model), opts.repeat * len(self.tasks)
+        if not todo:
+            log(f"{name}/{model}: all {total} trial(s) already in {self.endpoint.results}; skipping", err=True)
+            return
+        if len(todo) < total:
+            log(f"{name}/{model}: resuming, {len(todo)} of {total} trial(s) to go", err=True)
+        client = ModelClient(f"{name}/{model}", self.endpoint.base, model, opts, self.stop)
+        if opts.before_model:
+            env = {"LLM_BENCH_ENDPOINT": name, "LLM_BENCH_URL": client.base, "LLM_BENCH_MODEL": model}
+            run_before_model(client.label, opts.before_model, env, self.stop)
+        load_seconds, context, error = prepare_model(client)
+        model_info = {"load_seconds": load_seconds, "context": context}
+        if error:
+            self.skip_rest(model, todo, (f"loading failed ({error})", error, "load"), model_info)
+            return
+        self.run_trials(client, model_dir, todo, model_info)
+
+    def run_trials(self, client, model_dir, todo, model_info):
+        """Run the model's trials in todo, stopping early after too many request errors in a row or replies that hit
+        --max-tokens (skip_reason)."""
+        model_errors = 0  # consecutive trials that ended in a request error
+        length_finishes = 0  # trials whose last reply hit --max-tokens
+        for i, task in enumerate(todo):
+            reason = self.skip_reason(model_errors, length_finishes)
+            if reason:
+                self.skip_rest(client.model, todo[i:], reason, model_info)
+                return
+            result = self.run_trial(client, model_dir, task)
+            model_errors = model_errors + 1 if is_model_error(result["finish_reason"]) else 0
+            length_finishes += result["finish_reason"] == "length"
+            self.record(client.model, task, result, model_info)
+
+    def skip_reason(self, model_errors, length_finishes):
+        """Why to skip the model's remaining trials, as skip_rest's (why, finish reason, fail stage), or None."""
+        if model_errors >= MAX_MODEL_ERRORS:
+            return f"{model_errors} request errors in a row", "skipped", "request"
+        limit = self.opts.max_length_finishes
+        if limit and length_finishes >= limit:
+            return f"{length_finishes} replies hit --max-tokens", "skipped", "budget"
+        return None
+
+    def run_trial(self, client, model_dir, task):
+        """Run one trial of task, keeping its transcript under the trial's own directory."""
+        repeat = self.numbered[(client.model, task["name"], task["config"])] + 1
+        label = f"{client.label}/{task['name']}" + (f"#{repeat}" if self.opts.repeat > 1 else "")
+        # Trial numbers restart for each config, so it's part of the path: no trial can replace the transcript
+        # of another config's trial.
+        taskdir = self.endpoint.runs_dir / model_dir / task["name"] / task["config"] / f"repeat_{repeat}"
+        return Trial(client._replace(label=label), task, taskdir).run()
+
+
+def nonempty_file(path):
+    """Whether path exists and isn't empty."""
+    return path.exists() and path.stat().st_size > 0
+
+
+def run_endpoint(endpoint, run):
+    """Run run.opts.repeat rounds of trials for each model of one endpoint (with --resume, only the trials not yet
+    finished in its results file). Appends each row to the results file (and to run.rows) as it completes."""
+    new_file = not nonempty_file(endpoint.results)
+    existing = [] if new_file else [r for r in read_results(endpoint.results) if r["endpoint"] == endpoint.name]
+    # Rows are written as they complete, so an aborted run keeps every finished trial.
+    with open(endpoint.results, "a", newline="", encoding="utf-8") as f:
+        endpoint_run = EndpointRun(endpoint, run, f, existing)
+        if new_file:
+            endpoint_run.w.writeheader()
+            f.flush()
+        endpoint_run.run_models()
 
 
 def new_run_id(now=None):
@@ -2318,41 +2603,49 @@ def throughput(trials):
 def mean_reasoning_tokens(tasks):
     """Reasoning tokens per round, summed over tasks ({task: rows}), or None unless every trial with a reply
     reported them (see summarize)."""
-    trials = [r for task_rows in tasks.values() for r in task_rows]
-    # Every trial with a reply needs a count, including one that got replies and then a request error (a
-    # request error ends a trial, so every attempt before the last got a reply): its completion tokens count,
-    # so its unknown reasoning tokens can't count as zero.
-    with_replies = [r for r in trials if ended_with_reply(r) or (r.get("attempts") or 0) > 1]
+    with_replies = [r for task_rows in tasks.values() for r in task_rows if got_reply(r)]
     if not with_replies or any(r.get("reasoning_tokens") is None for r in with_replies):
         return None
-    return sum(sum(r.get("reasoning_tokens") or 0 for r in task_rows) / len(task_rows) for task_rows in tasks.values())
+    return sum(row_mean(task_rows, "reasoning_tokens") for task_rows in tasks.values())
+
+
+def got_reply(row):
+    """Whether a trial got at least one reply, including one that got replies and then a request error (a request
+    error ends a trial, so every attempt before the last got a reply): its completion tokens count, so its unknown
+    reasoning tokens can't count as zero."""
+    return ended_with_reply(row) or (row.get("attempts") or 0) > 1
+
+
+def row_mean(rows, key):
+    """The mean of a numeric column over rows, an empty cell (None) counting as 0."""
+    return sum(r.get(key) or 0 for r in rows) / len(rows)
 
 
 def add_task_scores(g, task, task_rows):
     """Add one task's trials (rows from different rounds) to the group's scores, means and per-task counts."""
     n = len(task_rows)
-    p1 = sum(r["passed_on"] == 1 for r in task_rows) / n
-    p = sum(r["passed"] for r in task_rows) / n
+    passed_first = sum(r["passed_on"] == 1 for r in task_rows)
+    passed = sum(r["passed"] for r in task_rows)
+    p1, p = passed_first / n, passed / n
     g["p1"] += p1
     g["pass"] += p
-    # Variance of one round's score: a sum of per-task Bernoulli variables (unbiased estimate).
-    correction = n / (n - 1) if n > 1 else 0.0
-    g["var1"] += p1 * (1 - p1) * correction
-    g["var"] += p * (1 - p) * correction
-    g["pt"] += sum(r["prompt_tokens"] for r in task_rows) / n
-    g["ct"] += sum(r["completion_tokens"] for r in task_rows) / n
-    g["s"] += sum(r["seconds"] for r in task_rows) / n
-    g["per_task"][task] = {
-        "lang": task_rows[0]["lang"],
-        "trials": n,
-        "passed": sum(r["passed"] for r in task_rows),
-        "passed_on_first": sum(r["passed_on"] == 1 for r in task_rows),
-    }
+    g["var1"] += pass_variance(p1, n)
+    g["var"] += pass_variance(p, n)
+    g["pt"] += row_mean(task_rows, "prompt_tokens")
+    g["ct"] += row_mean(task_rows, "completion_tokens")
+    g["s"] += row_mean(task_rows, "seconds")
+    lang = task_rows[0]["lang"]
+    g["per_task"][task] = {"lang": lang, "trials": n, "passed": passed, "passed_on_first": passed_first}
     g["load"] = max(g["load"], *(r.get("load_seconds") or 0.0 for r in task_rows))
-    lang = g["langs"][task_rows[0]["lang"]]
-    lang[0] += p
-    lang[1] += 1
+    g["langs"][lang][0] += p
+    g["langs"][lang][1] += 1
     g["trials"].append(n)
+
+
+def pass_variance(p, n):
+    """The variance of one round's pass of a task (a Bernoulli variable) from n trials with pass rate p: an unbiased
+    estimate, 0 for a single trial. A round's score is the sum of these variables."""
+    return p * (1 - p) * (n / (n - 1) if n > 1 else 0.0)
 
 
 def scored_trials(task_rows):
@@ -2490,11 +2783,16 @@ def has_spread(g):
     return min(g["trials"]) > 1
 
 
-def score_cell(value, var, n, repeated, spread):
-    """A pass count: mean±sd/n with several rounds (mean/n when the spread can't be estimated), otherwise count/n."""
+SCORE_VARIANCE = {"p1": "var1", "pass": "var"}  # the group key of each pass count's variance
+
+
+def score_cell(g, key, repeated):
+    """The group's pass count g[key] ("p1" or "pass"): mean±sd/n with several rounds (mean/n when the spread can't
+    be estimated), otherwise count/n."""
+    value, n = g[key], g["n"]
     if not repeated:
         return f"{round(value)}/{n}"
-    return f"{value:.1f}±{math.sqrt(var):.1f}/{n}" if spread else f"{value:.1f}/{n}"
+    return f"{value:.1f}±{math.sqrt(g[SCORE_VARIANCE[key]]):.1f}/{n}" if has_spread(g) else f"{value:.1f}/{n}"
 
 
 def lang_cell(lang_counts, repeated):
@@ -2511,9 +2809,7 @@ def summary_row(g, layout):
     if repeated:
         lo, hi = min(g["trials"]), max(g["trials"])
         cells.append(str(lo) if lo == hi else f"{lo}-{hi}")
-    spread = has_spread(g)
-    cells += [score_cell(g["p1"], g["var1"], g["n"], repeated, spread)]
-    cells += [score_cell(g["pass"], g["var"], g["n"], repeated, spread)]
+    cells += [score_cell(g, "p1", repeated), score_cell(g, "pass", repeated)]
     cells += [lang_cell(g["langs"][lang], repeated) if lang in g["langs"] else "-" for lang in layout["langs"]]
     cells += [f"{g['pt']:.0f}", f"{g['ct']:.0f}"]
     if layout["reasoning"]:
@@ -2612,15 +2908,30 @@ def per_task_records(groups):
 def summary_notes(groups, dropped, layout, escape=str):
     """Explanations and warnings to print under the summary; escape is applied to the model labels in them (for
     Markdown)."""
-    notes = []
-    if layout["repeated"]:
-        notes.append(
-            "with several rounds: mean passes per round ± the standard deviation of one round's score; "
-            "tokens and seconds are means per round"
-        )
+    return [
+        *round_notes(groups, layout, escape),
+        *left_out_notes(groups, dropped),
+        *comparability_warnings(groups, layout, escape),
+    ]
+
+
+def round_notes(groups, layout, escape):
+    """summary_notes on what the cells mean with several rounds."""
+    if not layout["repeated"]:
+        return []
+    notes = [
+        "with several rounds: mean passes per round ± the standard deviation of one round's score; "
+        "tokens and seconds are means per round"
+    ]
     unspread = [escape(group_label(g, layout)) for g in groups if not has_spread(g)]
-    if layout["repeated"] and unspread:
+    if unspread:
         notes.append(f"no ± for {', '.join(unspread)}: some tasks have only one trial, so the spread is unknown")
+    return notes
+
+
+def left_out_notes(groups, dropped):
+    """summary_notes on rows that weren't scored: dropped is the number from older versions of a task."""
+    notes = []
     if dropped:
         notes.append(
             f"{dropped} row(s) from older versions of a task were left out: models with the same settings "
@@ -2632,6 +2943,12 @@ def summary_notes(groups, dropped, layout, escape=str):
             f"{retried} row(s) of trials that ended in a request error or were skipped were left out: a later run "
             "(e.g. --resume) ran those trials again"
         )
+    return notes
+
+
+def comparability_warnings(groups, layout, escape):
+    """summary_notes warning about scores that aren't comparable or may be cut off."""
+    notes = []
     missing = [f"{escape(group_label(g, layout))} (missing {', '.join(tasks)})" for g, tasks in task_set_gaps(groups)]
     if missing:
         notes.append(
@@ -2707,16 +3024,25 @@ def finite_float(value):
 def same_json_value(a, b):
     """Whether two request parameter values are the same JSON value: False and 0 (or True and 1) aren't, also
     inside lists and objects, where Python's == would treat them as equal."""
-    numbers = (int, float)
-    if type(a) in numbers and type(b) in numbers:
+    if is_json_number(a) and is_json_number(b):
         return a == b
     if type(a) is not type(b):
         return False
+    if isinstance(a, list | dict):
+        return same_json_items(a, b)
+    return a == b
+
+
+def same_json_items(a, b):
+    """same_json_value for two lists or two dicts: the same items (or keys), with the same JSON values."""
     if isinstance(a, list):
         return len(a) == len(b) and all(map(same_json_value, a, b))
-    if isinstance(a, dict):
-        return a.keys() == b.keys() and all(same_json_value(a[key], b[key]) for key in a)
-    return a == b
+    return a.keys() == b.keys() and all(same_json_value(a[key], b[key]) for key in a)
+
+
+def is_json_number(value):
+    """Whether value is an int or a float, not a bool."""
+    return type(value) in (int, float)
 
 
 def reject_constant(name):
@@ -2782,12 +3108,30 @@ The API key is read from --api-key, LLM_BENCH_API_KEY or OPENAI_API_KEY, in that
 
 def parse_args():
     """Parse and validate the command line (endpoints may also come from LLM_BENCH_ENDPOINTS)."""
+    ap = argument_parser()
+    args = ap.parse_args()
+    try:
+        complete_args(args)
+    except ValueError as e:
+        ap.error(str(e))
+    return args
+
+
+def argument_parser():
+    """The command-line parser."""
     ap = argparse.ArgumentParser(
         description="Benchmark LLMs served over an OpenAI-compatible API on Python, C, C++, Rust, Go, TypeScript, "
         "x86-64 assembly, Bash and terminal tasks. Generated code is built and tested in a sandbox.",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    for add_args in (add_selection_args, add_request_args, add_trial_args, add_summary_args, add_run_args):
+        add_args(ap)
+    return ap
+
+
+def add_selection_args(ap):
+    """Add the endpoint, model and task selection options to the argument parser ap."""
     ap.add_argument(
         "endpoints",
         nargs="*",
@@ -2822,6 +3166,10 @@ def parse_args():
         help="load tasks from DIR (same layout as the built-in tasks/ directory) instead of the "
         "built-in tasks. Repeatable; also pass the built-in directory to combine them",
     )
+
+
+def add_request_args(ap):
+    """Add the options for the API key and what each request sends to the argument parser ap."""
     ap.add_argument(
         "--api-key",
         help="bearer token sent to every endpoint; other local users can see command-line arguments, so prefer "
@@ -2866,6 +3214,10 @@ def parse_args():
         help="extra request parameter, e.g. top_p=0.9 or seed=1 (VALUE is parsed as JSON when "
         "possible). Repeatable. Recorded in the results",
     )
+
+
+def add_trial_args(ap):
+    """Add the options for which trials run to the argument parser ap."""
     ap.add_argument(
         "--repeat",
         type=positive_int,
@@ -2886,6 +3238,10 @@ def parse_args():
         help="skip a model's remaining trials after K of its trials ended with a reply cut off at "
         "--max-tokens (default: never)",
     )
+
+
+def add_summary_args(ap):
+    """Add the --summary mode options to the argument parser ap."""
     ap.add_argument(
         "--summary",
         nargs="+",
@@ -2904,6 +3260,10 @@ def parse_args():
         help="with --summary: also print a task x model table of passes per trial (with --format csv: "
         "instead of the summary, one row per model and task)",
     )
+
+
+def add_run_args(ap):
+    """Add the model preparation and output options to the argument parser ap."""
     ap.add_argument(
         "--no-context-check",
         dest="context_check",
@@ -2929,51 +3289,68 @@ def parse_args():
         help="where results_<endpoint>.csv and runs/ are written (default: current directory)",
     )
     ap.add_argument("-t", "--tag", help="write results_<endpoint>_<TAG>.csv instead of results_<endpoint>.csv")
-    args = ap.parse_args()
-    if not args.summary and (args.format or args.per_task):  # no default, so an explicit table is caught too
-        ap.error("--format and --per-task work only with --summary")
-    if args.summary and args.endpoints:  # checked before LLM_BENCH_ENDPOINTS fills them in
-        ap.error(f"--summary takes no endpoints: {' '.join(args.endpoints)}")
+
+
+def complete_args(args):
+    """Check the parsed command line and fill in what the environment supplies (LLM_BENCH_ENDPOINTS, the API key)
+    and the derived values (the safe tag, the request parameters). Raises ValueError for a usage error."""
+    check_summary_args(args)
     args.format = args.format or "table"
-    if not args.endpoints:
-        args.endpoints = os.environ.get("LLM_BENCH_ENDPOINTS", "").split()
-    if not args.endpoints and not args.list_tasks and not args.summary:
-        ap.error(
+    args.endpoints = args.endpoints or os.environ.get("LLM_BENCH_ENDPOINTS", "").split()
+    needs_endpoint = not (args.list_tasks or args.summary)
+    if needs_endpoint and not args.endpoints:
+        raise ValueError(
             "no endpoint given (e.g. http://localhost:11434/v1 for Ollama, http://localhost:1234/v1 for LM Studio)"
         )
-    args.api_key = args.api_key or os.environ.get("LLM_BENCH_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    args.api_key = api_key(args.api_key)
     if args.tag:
         args.tag = safe_name(args.tag)
-    args.params = request_params(ap, args.param, args.temperature)
-    return args
+    args.params = request_params(args.param, args.temperature)
 
 
-def request_params(ap, param, temperature):
-    """The extra request parameters from --param (KEY, VALUE) pairs and --temperature; conflicting values or
-    parameters the benchmark sets itself end the program with a usage error."""
+def api_key(option):
+    """The API key: the --api-key option, else LLM_BENCH_API_KEY, else OPENAI_API_KEY; None without one."""
+    return option or os.environ.get("LLM_BENCH_API_KEY") or os.environ.get("OPENAI_API_KEY")
+
+
+def check_summary_args(args):
+    """Raise ValueError for options that work only with --summary, or endpoints given with it."""
+    if not args.summary:
+        if args.format or args.per_task:  # no default, so an explicit table is caught too
+            raise ValueError("--format and --per-task work only with --summary")
+    elif args.endpoints:  # checked before LLM_BENCH_ENDPOINTS fills them in
+        raise ValueError(f"--summary takes no endpoints: {' '.join(args.endpoints)}")
+
+
+def request_params(param, temperature):
+    """The extra request parameters from --param (KEY, VALUE) pairs and --temperature. Raises ValueError for
+    conflicting values or parameters the benchmark sets itself."""
     params = {}
     for key, value in param:
-        if key in params and not same_json_value(params[key], value):
-            ap.error(f"--param {key}=... is given twice with different values")
-        params[key] = value
+        set_param(params, key, value, f"--param {key}=... is given twice with different values")
     if temperature is not None:
-        if not same_json_value(params.get("temperature", temperature), temperature):
-            ap.error("--temperature conflicts with --param temperature=...")
-        params["temperature"] = temperature
+        set_param(params, "temperature", temperature, "--temperature conflicts with --param temperature=...")
     reserved = sorted(RESERVED_PARAMS & params.keys())
     if reserved:
-        ap.error(f"--param can't set {', '.join(reserved)}")
+        raise ValueError(f"--param can't set {', '.join(reserved)}")
     return params
+
+
+def set_param(params, key, value, conflict):
+    """Set params[key] to value; raise ValueError(conflict) if it already holds a different JSON value."""
+    if key in params and not same_json_value(params[key], value):
+        raise ValueError(conflict)
+    params[key] = value
 
 
 def check_results_file(path):
     """Results are appended; refuse to mix rows into a file written with different columns. A file written by an
     older version whose columns are all still in FIELDS is upgraded: rewritten with empty cells in the new ones."""
-    if not path.exists() or path.stat().st_size == 0:
+    if not nonempty_file(path):
         return
     with open(path, newline="", encoding="utf-8") as f:
         header = next(csv.reader(f), [])
-    if header != FIELDS and (len(set(header)) != len(header) or not set(header) <= set(FIELDS)):
+    if not upgradable_header(header):
         sys.exit(
             f"{path} has different columns (written by another version?); "
             f"move it away or use another --tag or --output-dir"
@@ -2987,6 +3364,11 @@ def check_results_file(path):
             upgrade_results_file(path)
         except (OSError, ValueError, csv.Error) as e:
             sys.exit(f"cannot upgrade {path} to the current columns: {e}")
+
+
+def upgradable_header(header):
+    """Whether a results file's header has distinct columns that are all in FIELDS (as the current header does)."""
+    return len(set(header)) == len(header) and set(header) <= set(FIELDS)
 
 
 def upgrade_results_file(path):
@@ -3018,18 +3400,28 @@ def show_summary(paths, fmt, per_task):
     print_summary(rows, fmt, per_task)
 
 
+def matches_any(name, patterns):
+    """Whether name matches one of the shell glob patterns."""
+    return any(fnmatchcase(name, p) for p in patterns)
+
+
+def unmatched_patterns(patterns, names):
+    """The shell glob patterns that match none of names."""
+    return [p for p in patterns if not any(fnmatchcase(name, p) for name in names)]
+
+
 def select_tasks(args):
     """Load the tasks and keep the ones matching --task; warn about patterns that match no task."""
     try:
         all_tasks = load_tasks(args.tasks_dir or [DEFAULT_TASKS_DIR])
     except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
         sys.exit(f"cannot load tasks: {e}")
-    tasks = [t for t in all_tasks if not args.task or any(fnmatchcase(t["name"], p) for p in args.task)]
+    if not args.task:
+        return all_tasks
     if not args.list_tasks:
-        for p in args.task:
-            if not any(fnmatchcase(t["name"], p) for t in all_tasks):
-                log(f"warning: task pattern {p!r} matched no task (see --list-tasks)", err=True)
-    return tasks
+        for p in unmatched_patterns(args.task, [t["name"] for t in all_tasks]):
+            log(f"warning: task pattern {p!r} matched no task (see --list-tasks)", err=True)
+    return [t for t in all_tasks if matches_any(t["name"], args.task)]
 
 
 def warn_plaintext_api_key(endpoints, api_key):
@@ -3064,7 +3456,7 @@ def parse_endpoints(specs):
 def select_models(ids, patterns):
     """The model IDs matching any of the --model patterns, or passing the default filter without patterns."""
     if patterns:
-        return [m for m in ids if any(fnmatchcase(m, p) for p in patterns)]
+        return [m for m in ids if matches_any(m, patterns)]
     return [m for m in ids if default_model_filter(m)]
 
 
@@ -3077,9 +3469,8 @@ def plan_models(args, endpoints):
         if models:
             plan[name] = models
             log(f"{name} ({base}): {len(models)} model(s): {', '.join(models)}", err=True)
-    for p in args.model:
-        if not any(fnmatchcase(m, p) for models in plan.values() for m in models):
-            log(f"warning: pattern {p!r} matched no model", err=True)
+    for p in unmatched_patterns(args.model, [m for models in plan.values() for m in models]):
+        log(f"warning: pattern {p!r} matched no model", err=True)
     return plan
 
 
@@ -3111,7 +3502,6 @@ def output_paths(args, plan):
 
 def main():
     """Command-line entry point: print a summary of results files, list tasks, or run the benchmark."""
-    global GO_CACHE
     args = parse_args()
     if args.summary:
         show_summary(args.summary, args.format, args.per_task)
@@ -3123,8 +3513,13 @@ def main():
         return
     if not tasks:
         sys.exit("no tasks selected")
-    endpoints = parse_endpoints(args.endpoints)
-    warn_plaintext_api_key(endpoints, args.api_key)
+    run_benchmark(args, tasks)
+
+
+def run_benchmark(args, tasks):
+    """Check the toolchains and the sandbox, then run the tasks on every selected model of the endpoints."""
+    endpoint_urls = parse_endpoints(args.endpoints)
+    warn_plaintext_api_key(endpoint_urls, args.api_key)
 
     check_toolchains(tasks)
     check_sandbox()
@@ -3134,7 +3529,15 @@ def main():
     args.settings_hash = settings_hash(settings)
     tasks = [{**t, "config": config_hash(settings, t)} for t in tasks]
 
-    plan = plan_models(args, endpoints)
+    endpoints = plan_endpoints(args, endpoint_urls)
+    with go_build_cache(go_trials_left(args, endpoints, tasks)):
+        run_all(args, endpoints, tasks)
+
+
+def plan_endpoints(args, endpoint_urls):
+    """The endpoints to run (Endpoint, from endpoint name -> base URL) with their selected models and output files;
+    exit if no model is selected."""
+    plan = plan_models(args, endpoint_urls)
     if not plan:
         sys.exit("no models selected")
     if args.before_model and len(plan) > 1:
@@ -3145,12 +3548,20 @@ def main():
             err=True,
         )
     outputs = output_paths(args, plan)
+    return [Endpoint(name, endpoint_urls[name], models, *outputs[name]) for name, models in plan.items()]
+
+
+@contextlib.contextmanager
+def go_build_cache(needed):
+    """For the duration of the block: if needed (a Go trial will run), a warmed Go build cache (prepare_go_cache) in a
+    temporary directory, removed afterwards."""
+    global GO_CACHE
     go_tmp = None
     try:
-        if go_trials_left(args, plan, tasks, outputs):
+        if needed:
             go_tmp = tempfile.TemporaryDirectory(prefix="llm-bench-go-")
             prepare_go_cache(go_tmp.name)
-        run_all(args, plan, endpoints, tasks, outputs)
+        yield
     finally:
         GO_CACHE = None  # it pointed into go_tmp
         if go_tmp is not None:
@@ -3159,37 +3570,32 @@ def main():
 
 def finished_trials(csv_path, endpoint):
     """Counter of the endpoint's finished trials in a results file per (model, task, config); empty without one."""
-    if not csv_path.exists() or not csv_path.stat().st_size:
+    if not nonempty_file(csv_path):
         return Counter()
     rows = read_results(csv_path)
     return Counter((r["model"], r["task"], r["config"]) for r in rows if r["endpoint"] == endpoint and is_finished(r))
 
 
-def go_trials_left(args, plan, tasks, outputs):
+def go_trials_left(args, endpoints, tasks):
     """Whether any Go trial will run: with --resume, one not yet finished in the results file (so a run with nothing
     left doesn't spend a minute warming the Go build cache)."""
     go_tasks = [t for t in tasks if t["lang"] == "go"]
     if not go_tasks or not args.resume:
         return bool(go_tasks)
-    for name, models in plan.items():
-        finished = finished_trials(outputs[name][0], name)
-        if any(finished[(m, t["name"], t["config"])] < args.repeat for m in models for t in go_tasks):
+    for endpoint in endpoints:
+        finished = finished_trials(endpoint.results, endpoint.name)
+        if any(finished[(m, t["name"], t["config"])] < args.repeat for m in endpoint.models for t in go_tasks):
             return True
     return False
 
 
-def run_all(args, plan, endpoints, tasks, outputs):
+def run_all(args, endpoints, tasks):
     """Run every endpoint in its own thread; print the summary at the end or on Ctrl-C."""
-    rows, stop, threads = [], threading.Event(), []
-    for name, models in plan.items():
-        csv_path, runs_dir = outputs[name]
+    run = Run(args, tasks, [], threading.Event())
+    threads = []
+    for endpoint in endpoints:
         # Daemon threads: on Ctrl-C the process exits without waiting for in-flight requests.
-        t = threading.Thread(
-            target=run_endpoint,
-            name=name,
-            daemon=True,
-            args=(name, endpoints[name], models, tasks, args, csv_path, runs_dir, rows, stop),
-        )
+        t = threading.Thread(target=run_endpoint, name=endpoint.name, daemon=True, args=(endpoint, run))
         t.start()
         threads.append(t)
     try:
@@ -3197,21 +3603,19 @@ def run_all(args, plan, endpoints, tasks, outputs):
             while t.is_alive():
                 t.join(0.5)
     except KeyboardInterrupt:
-        stop.set()
+        run.stop.set()
         log("interrupted; results so far are in the CSV file(s)", err=True)
         stop_active_units()
         stop_active_hooks()
-        print_summary(list(rows))
+        print_summary(list(run.rows))
         sys.exit(130)
-    if args.resume:  # show the complete picture, not just the trials added now
-        rows = [
-            r
-            for name, (csv_path, _) in outputs.items()
-            if csv_path.exists()
-            for r in read_results(csv_path)
-            if r["endpoint"] == name
-        ]
-    print_summary(rows)
+    if not args.resume:
+        print_summary(run.rows)
+        return
+    # With --resume, show the complete picture, not just the trials added now.
+    print_summary(
+        [r for e in endpoints if e.results.exists() for r in read_results(e.results) if r["endpoint"] == e.name]
+    )
 
 
 if __name__ == "__main__":
