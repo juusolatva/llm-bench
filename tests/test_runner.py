@@ -4,14 +4,13 @@ import csv
 import json
 import re
 import shlex
-import socket
 import sys
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
-from conftest import MODEL_DIR, Reply
+from conftest import MODEL_DIR, Reply, free_port
 from conftest import MockServer as llm_bench_mock_server
 
 import llm_bench
@@ -157,12 +156,6 @@ def test_chat_success(mock_server):
     text, finish, usage, error, seconds = chat(s)
     assert (text, finish, usage, error) == ("hello", "stop", {"prompt_tokens": 10, "completion_tokens": 5}, None)
     assert 0 < seconds < 5  # duration of the request
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def test_chat_server_down_retries_then_gives_up(monkeypatch, capsys):
@@ -538,6 +531,32 @@ def test_stop_active_hooks_kills_a_running_command():
     t.join(10)
     assert errors == ["m/a: --before-model failed (killed by signal 9)"]
     assert not llm_bench.ACTIVE_HOOKS
+
+
+@pytest.mark.parametrize(
+    "server_options",
+    [
+        {"replies": [Reply(status=500, body=b"{}")]},  # the task's request fails
+        {"replies": ["```python\nx = 1\n```"], "probe_reply": Reply(status=500, body=b"{}")},  # loading fails
+    ],
+)
+def test_request_failing_after_interrupt_is_not_recorded(mock_server, tmp_path, monkeypatch, server_options):
+    # Ctrl-C may also stop a server started from the same terminal, so the request in flight fails: that error says
+    # nothing about the model, so neither a failed trial nor a "load" row for every remaining trial is written.
+    s, stop = mock_server(**server_options), threading.Event()
+    real_http_json = llm_bench.http_json
+
+    def http_json(*args, **kwargs):
+        stop.set()  # as if Ctrl-C arrived while waiting for the reply
+        return real_http_json(*args, **kwargs)
+
+    monkeypatch.setattr(llm_bench, "http_json", http_json)
+    rows = []
+    llm_bench.run_endpoint(
+        "m", s.url, ["test/model"], TASKS[:3], opts(), tmp_path / "results.csv", tmp_path / "runs", rows, stop
+    )
+    assert rows == []
+    assert llm_bench.read_results(tmp_path / "results.csv") == []
 
 
 def test_interrupted_attempt_is_not_recorded(mock_server, tmp_path, monkeypatch):
@@ -930,6 +949,28 @@ def test_read_results_rejects_other_csv(tmp_path):
         llm_bench.read_results(path)
 
 
+@pytest.mark.parametrize(
+    ("cells", "message"),
+    [
+        ("2,1,1,1.0,", "line 2: passed is 2, not 0 or 1"),
+        ("1,-1,1,1.0,", "line 2: passed_on is negative"),
+        ("1,1,0,1.0,", "line 2: repeat is 0"),
+        ("1,1,1,nan,", "line 2: seconds is nan"),
+        ("1,1,1,inf,", "line 2: seconds is inf"),
+        ("1,1,1,-1,", "line 2: seconds is -1.0"),
+        ("1,1,1,1.0,-inf", "line 2: usage_seconds is -inf"),
+    ],
+)
+def test_read_results_rejects_impossible_numbers(tmp_path, cells, message):
+    # Values no run writes, which would otherwise crash the summary (math.sqrt of a negative variance) or skew it.
+    path = tmp_path / "r.csv"
+    path.write_text(
+        f"endpoint,model,task,lang,passed,passed_on,repeat,seconds,usage_seconds\ne,m,py_a,python,{cells}\n"
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        llm_bench.read_results(path)
+
+
 def usage_reply(text="", **usage):
     return Reply(
         body=json.dumps(
@@ -1209,9 +1250,9 @@ def test_print_summary_csv(capsys):
         "rounds_min": "1",
         "rounds_max": "2",
         "pass1": "1.5",
-        "pass1_sd": "0.707",
+        "pass1_sd": "",  # go_b has one trial: the spread is unknown
         "passed": "1.5",
-        "passed_sd": "0.707",
+        "passed_sd": "",
         "python": "0.5",
         "python_tasks": "1",
         "go": "1.0",
@@ -1232,6 +1273,24 @@ def test_print_summary_csv_single_round_has_no_spread(capsys):
     (rec,) = csv.DictReader(capsys.readouterr().out.splitlines())
     assert (rec["pass1_sd"], rec["passed_sd"], rec["reasoning_tokens"], rec["tok_per_s"]) == ("", "", "", "")
     assert rec["seconds_per_pass"] == ""  # no passes
+
+
+def test_print_summary_no_spread_where_a_task_has_one_trial(capsys):
+    rows = [row("py_a", 1, model="multi"), row("py_a", 0, model="multi"), row("py_b", 1, model="multi")]
+    rows += [row("py_a", 1, model="multi"), row("py_b", 0, model="multi")]  # 3 + 2 trials: spread known
+    rows += [row("py_a", 1, model="one"), row("py_b", 0, model="one")]  # one round alongside the repeated model
+    rows += [row("py_a", 1, model="mixed"), row("py_a", 1, model="mixed"), row("py_b", 1, model="mixed")]
+    llm_bench.print_summary(rows)
+    out = capsys.readouterr().out
+    lines = {line.split()[1]: line.split() for line in out.splitlines() if line.startswith("e ")}
+    assert lines["multi"][2:5] == ["2-3", "1.2±0.9/2", "1.2±0.9/2"]
+    assert lines["one"][2:5] == ["1", "1.0/2", "1.0/2"]  # no ±0.0: one trial says nothing about the spread
+    assert lines["mixed"][2:5] == ["1-2", "2.0/2", "2.0/2"]  # py_b's single trial would count as zero variance
+    assert "no ± for e/mixed, e/one: some tasks have only one trial" in out  # in summary order
+    llm_bench.print_summary(rows, fmt="csv")
+    recs = {r["model"]: r for r in csv.DictReader(capsys.readouterr().out.splitlines())}
+    assert (recs["multi"]["pass1_sd"], recs["multi"]["passed_sd"]) == ("0.913", "0.913")  # sqrt(1/3 + 1/2)
+    assert [(r["pass1_sd"], r["passed_sd"]) for m, r in recs.items() if m != "multi"] == [("", ""), ("", "")]
 
 
 PER_TASK_ROWS = [
