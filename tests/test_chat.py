@@ -142,8 +142,9 @@ def test_chat_success(mock_server):
 
 def test_chat_server_down_retries_then_gives_up(monkeypatch, capsys):
     monkeypatch.setattr(llm_bench, "SERVER_RETRY_DELAYS_S", (0, 0))
+    down = client(f"http://127.0.0.1:{free_port()}/v1")
     with pytest.raises(llm_bench.ServerDown):
-        llm_bench.chat(client(f"http://127.0.0.1:{free_port()}/v1"), {})
+        llm_bench.chat(down, {})
     assert capsys.readouterr().err.count("retrying in 0s") == 2
 
 
@@ -169,5 +170,6 @@ def test_chat_server_down_interrupted(monkeypatch):
     monkeypatch.setattr(llm_bench, "SERVER_RETRY_DELAYS_S", (60,))
     stop = threading.Event()
     stop.set()
+    down = client(f"http://127.0.0.1:{free_port()}/v1", stop)
     with pytest.raises(llm_bench.Interrupted):
-        llm_bench.chat(client(f"http://127.0.0.1:{free_port()}/v1", stop), {})
+        llm_bench.chat(down, {})

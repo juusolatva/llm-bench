@@ -118,10 +118,9 @@ def test_run_all_stops_on_ctrl_c(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(llm_bench.threading.Thread, "join", join)
     monkeypatch.setattr(llm_bench, "stop_active_units", lambda: stopped.append(True))
     args = SimpleNamespace(resume=False)
+    endpoints = [llm_bench.Endpoint("e", "http://localhost:1/v1", ["m"], tmp_path / "r.csv", tmp_path / "runs")]
     with pytest.raises(SystemExit) as exc:
-        llm_bench.run_all(
-            args, [llm_bench.Endpoint("e", "http://localhost:1/v1", ["m"], tmp_path / "r.csv", tmp_path / "runs")], []
-        )
+        llm_bench.run_all(args, endpoints, [])
     assert exc.value.code == 130
     assert stopped == [True]
     captured = capsys.readouterr()

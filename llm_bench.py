@@ -2319,7 +2319,8 @@ def convert_cells(row):
     for k in FLOAT_FIELDS:
         row[k] = float(row.get(k) or 0)
     for k in FIELDS:
-        row.setdefault(k, "")
+        if row.get(k) is None:
+            row[k] = ""
     for k, empty in TOKEN_FIELDS.items():
         row[k] = token_count(row[k], empty)
     # Empty in rows from before the column existed; summarize falls back to an estimate for them.
