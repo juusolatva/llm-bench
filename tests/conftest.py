@@ -92,8 +92,11 @@ class MockHandler(BaseHTTPRequestHandler):
         mock.gets.append(self.path)
         if not self._authorized():
             return
-        if mock.models_reply is not None:
-            self._send_reply(mock.models_reply)
+        reply = mock.models_reply
+        if isinstance(reply, list):
+            reply = reply.pop(0) if len(reply) > 1 else reply[0]
+        if reply is not None:
+            self._send_reply(reply)
         elif self.path == "/v1/models":
             self._send(200, {"data": [{"id": m} for m in mock.models]})
         else:
@@ -165,7 +168,8 @@ class MockServer:
     `probes`. They report one prompt token per word plus 10; `context` caps the reported count (a server
     that truncates prompts), `reject_over` answers HTTP 400 above that many tokens, and `probe_reply`
     (a Reply) replaces the answer to every probe (e.g. a model that fails to load); a list of Replies answers
-    the probes in order, the last one repeating. `models_reply` (a Reply) replaces the answer to GET /models.
+    the probes in order, the last one repeating. `models_reply` (a Reply) replaces the answer to GET /models;
+    a list of Replies answers them in order, the last one repeating, and None in it means the normal list.
     The paths of GET requests are kept in `gets`."""
 
     models: tuple | list = ("test/model",)
@@ -174,13 +178,15 @@ class MockServer:
     context: int | None = None
     reject_over: int | None = None
     probe_reply: Reply | list | None = None
-    models_reply: Reply | None = None
+    models_reply: Reply | list | None = None
 
     def __post_init__(self):
         self.models = list(self.models)
         self.replies = list(self.replies)
         if isinstance(self.probe_reply, list):
             self.probe_reply = list(self.probe_reply)
+        if isinstance(self.models_reply, list):
+            self.models_reply = list(self.models_reply)
         self.gets = []
         self.requests = []
         self.probes = []

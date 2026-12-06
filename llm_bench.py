@@ -17,6 +17,7 @@ import argparse
 import bisect
 import contextlib
 import csv
+import email.utils
 import hashlib
 import http.client
 import io
@@ -56,6 +57,10 @@ DEFAULT_MAX_TOKENS = 16384  # worst-case prompt (~9k tokens) + max tokens must f
 DEFAULT_ATTEMPTS = 3  # 1 = no feedback; N = initial attempt + N-1 attempts with build/test feedback
 MAX_MODEL_ERRORS = 3  # skip the rest of a model after this many request errors in a row
 SERVER_RETRY_DELAYS_S = (10, 30, 60)  # waits before retrying while the server is unreachable, then give up
+# Waits before resending a request refused with HTTP 429 (rate limited) that has no Retry-After header, then
+# give up. They span more than a minute, the usual window of per-minute limits.
+RATE_LIMIT_RETRY_DELAYS_S = (5, 15, 30, 60, 120)
+MAX_RETRY_AFTER_S = 300  # a longer Retry-After means a spent quota, not a burst: the request fails without waiting
 BEFORE_MODEL_TIMEOUT_S = 300  # --before-model command (e.g. unloading the previous model)
 BEFORE_MODEL_OUTPUT_BYTES = 2000  # end of a failed --before-model command's output shown in the log
 BEFORE_MODEL_OUTPUT_GRACE_S = 1  # read the rest of its output for at most this long after it exits
@@ -760,7 +765,7 @@ def list_models(name, base, api_key):
     listed. IDs that aren't printable strings of at most MAX_MODEL_ID_CHARS characters are left out (with a
     message): they would break transcript paths, the results file or the summary."""
     try:
-        ids = [m["id"] for m in http_json(f"{base}/models", timeout=10, api_key=api_key)["data"]]
+        ids = [m["id"] for m in get_models(name, base, api_key)["data"]]
     except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError) as e:
         log(f"{name}: skipping, cannot list models at {base}/models: {e}", err=True)
         return []
@@ -772,6 +777,22 @@ def list_models(name, base, api_key):
             err=True,
         )
     return list(dict.fromkeys(valid))
+
+
+def get_models(label, base, api_key):
+    """The decoded reply to GET base/models (http_json), sent again after a wait (rate_limit_wait) while the server
+    refuses it with HTTP 429, like a chat request. Raises http_json's errors, the last HTTP 429 included. It runs
+    before the run starts, so nothing but Ctrl-C (KeyboardInterrupt) interrupts the waits."""
+    for delay in (*RATE_LIMIT_RETRY_DELAYS_S, None):
+        try:
+            return http_json(f"{base}/models", timeout=10, api_key=api_key)
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                raise
+            e.close()
+            if not rate_limit_wait(label, threading.Event(), retry_after_seconds(e.headers), delay):
+                raise
+    raise AssertionError("unreachable")
 
 
 def default_model_filter(model_id):
@@ -1702,11 +1723,24 @@ class Interrupted(Exception):
     """The run was interrupted (Ctrl-C) while waiting."""
 
 
+class RateLimited(Exception):
+    """The server refused a chat request with HTTP 429: result is chat()'s result for that reply, retry_after the
+    wait in seconds its Retry-After header asks for (None without a valid one)."""
+
+    def __init__(self, result, retry_after):
+        super().__init__("rate limited")
+        self.result = result
+        self.retry_after = retry_after
+
+
 def server_reachable(base, api_key):
     """Whether the endpoint answers its /models request (used to tell a dead server from a failed request)."""
     try:
         http_json(f"{base}/models", timeout=10, api_key=api_key)
         return True
+    except urllib.error.HTTPError as e:  # an OSError too
+        e.close()
+        return e.code == 429  # rate limited: it answers, just not now
     except (OSError, ValueError, http.client.HTTPException):
         return False
 
@@ -1729,6 +1763,38 @@ def http_error_detail(e):
         return e.read(500).decode("utf-8", errors="replace").strip()
     except (OSError, http.client.HTTPException):
         return ""
+
+
+def retry_after_seconds(headers):
+    """The wait in seconds (rounded up, at least 0) that a Retry-After header asks for, as seconds or an HTTP date,
+    or None without a valid one. headers is an HTTP error's headers, possibly None."""
+    value = (headers.get("Retry-After") or "").strip() if headers is not None else ""
+    if re.fullmatch(r"\d{1,9}(?:\.\d{1,9})?", value, re.ASCII):  # seconds; decimals aren't standard but common
+        return math.ceil(float(value))
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:  # "-0000": UTC with no claim about local time
+        when = when.replace(tzinfo=UTC)
+    return max(0, math.ceil((when - datetime.now(UTC)).total_seconds()))
+
+
+def rate_limit_wait(label, stop, retry_after, delay):
+    """Wait before resending a request the server refused with HTTP 429: retry_after seconds (its Retry-After) if
+    given, else delay. Returns False without waiting if no retry is left (delay is None) or the server asks for more
+    than MAX_RETRY_AFTER_S; raises Interrupted if the stop event (Ctrl-C) is set while waiting."""
+    if delay is None:
+        log(f"{label}: rate limited; giving up after {len(RATE_LIMIT_RETRY_DELAYS_S)} retries", err=True)
+        return False
+    wait = delay if retry_after is None else retry_after
+    if wait > MAX_RETRY_AFTER_S:
+        log(f"{label}: rate limited for {wait}s (Retry-After), over {MAX_RETRY_AFTER_S}s; giving up", err=True)
+        return False
+    log(f"{label}: rate limited; retrying in {wait}s", err=True)
+    if stop.wait(wait):
+        raise Interrupted from None
+    return True
 
 
 class ModelClient(NamedTuple):
@@ -1791,11 +1857,12 @@ def parse_reply(label, resp, seconds):
 
 def chat(client, payload):
     """POST one chat completion for client (a ModelClient). Returns (text, finish_reason, usage, error, seconds);
-    seconds is the duration of the last HTTP request alone, without the waits for an unreachable server.
-    error is None for a usable reply; otherwise it is the row's finish_reason for a failure that is the
+    seconds is the duration of the last HTTP request alone, without the waits for an unreachable or rate-limiting
+    server. error is None for a usable reply; otherwise it is the row's finish_reason for a failure that is the
     model's (or its loader's) problem rather than the server's: "timeout", "http_<code>", "bad_response"
-    or "disconnected". If the server itself is unreachable, wait and retry the same request; raise
-    ServerDown when it stays down, Interrupted if the run is interrupted while waiting or during the request:
+    or "disconnected". A request refused with HTTP 429 is sent again after a wait (rate_limit_wait), up to
+    len(RATE_LIMIT_RETRY_DELAYS_S) times, before it fails as "http_429". If the server itself is unreachable,
+    wait and retry the same request; raise ServerDown when it stays down, Interrupted if the run is interrupted while waiting or during the request:
     Ctrl-C may also have stopped a server started from the same terminal, so an error then says nothing about
     the model, and a row written after Ctrl-C could land after the summary."""
     result = send_chat(client, payload)
@@ -1806,15 +1873,34 @@ def chat(client, payload):
 
 def send_chat(client, payload):
     """chat() without the final check for Ctrl-C."""
+    for delay in (*RATE_LIMIT_RETRY_DELAYS_S, None):
+        try:
+            return request_chat(client, payload)
+        except RateLimited as e:
+            if not rate_limit_wait(client.label, client.stop, e.retry_after, delay):
+                return e.result
+    raise AssertionError("unreachable")
+
+
+def http_error_result(label, e, seconds):
+    """chat()'s result for the HTTP error reply e, which took seconds; raises RateLimited for HTTP 429."""
+    with e:  # closes the connection whatever happens to the exception
+        log(f"{label}: HTTP {e.code}: {http_error_detail(e) or e.reason}", err=True)
+    result = "", None, {}, f"http_{e.code}", seconds
+    if e.code == 429:
+        raise RateLimited(result, retry_after_seconds(e.headers))
+    return result
+
+
+def request_chat(client, payload):
+    """send_chat() without the retries of rate-limited requests: raises RateLimited for an HTTP 429 reply."""
     label, opts = client.label, client.opts
     for delay in (*SERVER_RETRY_DELAYS_S, None):
         t0 = time.monotonic()
         try:
             resp = http_json(f"{client.base}/chat/completions", payload, timeout=opts.timeout, api_key=opts.api_key)
         except urllib.error.HTTPError as e:  # the server answered: model failed to load, crashed, prompt too long
-            with e:  # closes the connection whatever happens to the exception
-                log(f"{label}: HTTP {e.code}: {http_error_detail(e) or e.reason}", err=True)
-            return "", None, {}, f"http_{e.code}", time.monotonic() - t0
+            return http_error_result(label, e, time.monotonic() - t0)
         except TimeoutError:  # raised directly only while waiting for the reply: the model was too slow
             log(f"{label}: no reply within {opts.timeout}s", err=True)
             return "", None, {}, "timeout", time.monotonic() - t0

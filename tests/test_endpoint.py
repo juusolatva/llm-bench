@@ -31,6 +31,14 @@ def test_model_error_streak_resets_on_success(mock_server, tmp_path):
     assert finishes == ["http_500", "http_500", "stop", "http_500", "http_500"]
 
 
+def test_rate_limited_request_is_retried_not_recorded(mock_server, tmp_path):
+    limited = Reply(status=429, body=b'{"error": "rate limit"}', headers={"Retry-After": "0"})
+    s = mock_server(replies=[limited, limited, "no code here"])
+    (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1], attempts=1)
+    assert (row["finish_reason"], row["attempts"]) == ("stop", 1)  # the reply after the retries, as one attempt
+    assert len(s.requests) == 3
+
+
 def test_no_code_reply(mock_server, tmp_path):
     s = mock_server(replies=["", "   "])
     (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1], attempts=2)

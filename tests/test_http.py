@@ -343,3 +343,28 @@ def test_http_json_reads_a_chunked_reply(monkeypatch):
             else:
                 assert llm_bench.http_json(url, timeout=5) == want
             t.join()
+
+
+def test_list_models_retries_when_rate_limited(mock_server, capsys):
+    limited = Reply(status=429, body=b'{"error": "rate limit"}', headers={"Retry-After": "0"})
+    s = mock_server(models_reply=[limited, None])
+    assert llm_bench.list_models("m", s.url, None) == ["test/model"]
+    assert s.gets == ["/v1/models"] * 2
+    assert "m: rate limited; retrying in 0s" in capsys.readouterr().err
+
+
+def test_list_models_gives_up_when_still_rate_limited(mock_server, monkeypatch, capsys):
+    monkeypatch.setattr(llm_bench, "RATE_LIMIT_RETRY_DELAYS_S", (0, 0))
+    s = mock_server(models_reply=Reply(status=429, body=b'{"error": "rate limit"}'))
+    assert llm_bench.list_models("m", s.url, None) == []
+    assert s.gets == ["/v1/models"] * 3  # the first request and 2 retries
+    err = capsys.readouterr().err
+    assert "m: rate limited; giving up after 2 retries" in err
+    assert "m: skipping, cannot list models" in err
+    assert "HTTP Error 429" in err
+
+
+@pytest.mark.parametrize(("status", "reachable"), [(429, True), (500, False), (401, False)])
+def test_server_reachable_counts_a_rate_limited_server_as_up(mock_server, status, reachable):
+    s = mock_server(models_reply=Reply(status=status, body=b"{}"))
+    assert llm_bench.server_reachable(s.url, None) is reachable

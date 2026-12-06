@@ -1,9 +1,15 @@
 """Request handling: chat()'s failure classification (HTTP errors, malformed or truncated replies, dropped
-connections, timeouts, server down) against the mock server."""
+connections, timeouts, server down) and its retries of rate-limited requests, against the mock server."""
 
+import email.message
+import email.utils
+import io
 import json
 import threading
 import time
+import urllib.error
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from conftest import MockServer as llm_bench_mock_server
@@ -173,3 +179,145 @@ def test_chat_server_down_interrupted(monkeypatch):
     down = client(f"http://127.0.0.1:{free_port()}/v1", stop)
     with pytest.raises(llm_bench.Interrupted):
         llm_bench.chat(down, {})
+
+
+class RecordingStop(threading.Event):
+    """A stop event whose waits return at once and are recorded (in seconds) in waits."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        return self.is_set()
+
+
+def rate_limited(retry_after=None):
+    return Reply(
+        status=429,
+        body=b'{"error": "rate limit exceeded"}',
+        headers={"Retry-After": retry_after} if retry_after is not None else None,
+    )
+
+
+def test_chat_retries_a_rate_limited_request_after_retry_after(mock_server, capsys):
+    s = mock_server(replies=[rate_limited("7"), rate_limited("1.2"), "hello"])
+    stop = RecordingStop()
+    text, _, _, error, _ = chat_with(s, stop)
+    assert (text, error) == ("hello", None)
+    assert stop.waits == [7, 2]  # Retry-After rounded up
+    assert len(s.requests) == 3
+    err = capsys.readouterr().err
+    assert 'HTTP 429: {"error": "rate limit exceeded"}' in err
+    assert "rate limited; retrying in 7s" in err
+
+
+def test_chat_seconds_are_the_last_request_after_rate_limit_retries(monkeypatch):
+    # Each refused request takes 2 s and the one that succeeds 0.5 s on a fake clock: chat() reports 0.5.
+    clock = [0.0]
+    reply = {"choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}]}
+
+    def http_json(url, payload=None, timeout=60, api_key=None):
+        clock[0] += 2 if len(calls) < 2 else 0.5
+        calls.append(url)
+        if len(calls) <= 2:
+            headers = email.message.Message()
+            headers["Retry-After"] = "3"
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", headers, io.BytesIO(b"slow down"))
+        return reply
+
+    calls = []
+    monkeypatch.setattr(llm_bench, "http_json", http_json)
+    monkeypatch.setattr(llm_bench, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    stop = RecordingStop()
+    text, _, _, error, seconds = llm_bench.chat(client("http://gpu-box/v1", stop), {"model": "test/model"})
+    assert (text, error, seconds) == ("hello", None, 0.5)
+    assert stop.waits == [3, 3]
+    assert len(calls) == 3
+
+
+def test_chat_rate_limit_without_retry_after_backs_off_then_fails(mock_server, monkeypatch, capsys):
+    monkeypatch.setattr(llm_bench, "RATE_LIMIT_RETRY_DELAYS_S", (1, 2, 3))
+    s = mock_server(replies=[rate_limited() for _ in range(5)])
+    stop = RecordingStop()
+    result = chat_with(s, stop)
+    assert result[:4] == ("", None, {}, "http_429")
+    assert stop.waits == [1, 2, 3]
+    assert len(s.requests) == 4  # the first request and 3 retries
+    assert "rate limited; giving up after 3 retries" in capsys.readouterr().err
+
+
+def test_chat_rate_limit_with_long_retry_after_fails_at_once(mock_server, capsys):
+    s = mock_server(replies=[rate_limited(str(llm_bench.MAX_RETRY_AFTER_S + 1)), "hello"])
+    stop = RecordingStop()
+    assert chat_with(s, stop)[3] == "http_429"
+    assert stop.waits == []
+    assert len(s.requests) == 1
+    assert f"over {llm_bench.MAX_RETRY_AFTER_S}s; giving up" in capsys.readouterr().err
+
+
+def test_chat_rate_limit_wait_interrupted(mock_server):
+    s = mock_server(replies=[rate_limited("60"), "hello"])
+    stop = RecordingStop()
+    stop.set()
+    with pytest.raises(llm_bench.Interrupted):
+        chat_with(s, stop)
+    assert stop.waits == [60]
+    assert len(s.requests) == 1
+
+
+def test_chat_does_not_retry_other_http_errors(mock_server):
+    s = mock_server(replies=[Reply(status=503, body=b"busy", headers={"Retry-After": "1"}), "hello"])
+    stop = RecordingStop()
+    assert chat_with(s, stop)[3] == "http_503"
+    assert stop.waits == []
+
+
+def chat_with(server, stop):
+    return llm_bench.chat(client(server.url, stop), {"model": "test/model", "messages": []})
+
+
+@pytest.mark.parametrize(
+    ("value", "want"),
+    [
+        ("0", 0),
+        (" 30 ", 30),
+        ("1.5", 2),
+        ("1e3", None),
+        ("-5", None),
+        ("1234567890", None),  # over 9 digits: not a plausible wait
+        ("\u0663", None),  # a digit, but not an ASCII one
+        ("soon", None),
+        ("", None),
+        (None, None),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", 0),  # in the past
+        ("Thu, 01 Jan 1970 00:00:00 -0000", 0),  # no time zone claim: read as UTC
+    ],
+)
+def test_retry_after_seconds(value, want):
+    headers = email.message.Message()
+    if value is not None:
+        headers["Retry-After"] = value
+    assert llm_bench.retry_after_seconds(headers) == want
+
+
+@pytest.mark.parametrize(("seconds_later", "want"), [(120, 120), (119.5, 120), (0.25, 1), (-30, 0)])
+def test_retry_after_seconds_http_date(monkeypatch, seconds_later, want):
+    # The date is a whole second; "now" is fixed so that a wait of a fraction of a second is rounded up.
+    date = datetime(2026, 12, 6, 12, 2, 0, tzinfo=UTC)
+    now = date - timedelta(seconds=seconds_later)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(llm_bench, "datetime", FixedClock)
+    headers = email.message.Message()
+    headers["Retry-After"] = email.utils.format_datetime(date, usegmt=True)
+    assert llm_bench.retry_after_seconds(headers) == want
+
+
+def test_retry_after_seconds_without_headers():
+    assert llm_bench.retry_after_seconds(None) is None
