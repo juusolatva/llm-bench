@@ -287,6 +287,7 @@ def chat_with(server, stop):
         ("1e3", None),
         ("-5", None),
         ("1234567890", None),  # over 9 digits: not a plausible wait
+        ("\u0663", None),  # a digit, but not an ASCII one
         ("soon", None),
         ("", None),
         (None, None),

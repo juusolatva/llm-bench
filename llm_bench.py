@@ -1769,7 +1769,7 @@ def retry_after_seconds(headers):
     """The wait in seconds (rounded up, at least 0) that a Retry-After header asks for, as seconds or an HTTP date,
     or None without a valid one. headers is an HTTP error's headers, possibly None."""
     value = (headers.get("Retry-After") or "").strip() if headers is not None else ""
-    if re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9})?", value):  # seconds; decimals aren't standard but common
+    if re.fullmatch(r"\d{1,9}(?:\.\d{1,9})?", value, re.ASCII):  # seconds; decimals aren't standard but common
         return math.ceil(float(value))
     try:
         when = email.utils.parsedate_to_datetime(value)
