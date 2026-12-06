@@ -3,10 +3,13 @@ connections, timeouts, server down) and its retries of rate-limited requests, ag
 
 import email.message
 import email.utils
+import io
 import json
 import threading
 import time
+import urllib.error
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from conftest import MockServer as llm_bench_mock_server
@@ -201,14 +204,37 @@ def rate_limited(retry_after=None):
 def test_chat_retries_a_rate_limited_request_after_retry_after(mock_server, capsys):
     s = mock_server(replies=[rate_limited("7"), rate_limited("1.2"), "hello"])
     stop = RecordingStop()
-    text, _, _, error, seconds = chat_with(s, stop)
+    text, _, _, error, _ = chat_with(s, stop)
     assert (text, error) == ("hello", None)
     assert stop.waits == [7, 2]  # Retry-After rounded up
     assert len(s.requests) == 3
-    assert seconds < 5  # the last request alone
     err = capsys.readouterr().err
     assert 'HTTP 429: {"error": "rate limit exceeded"}' in err
     assert "rate limited; retrying in 7s" in err
+
+
+def test_chat_seconds_are_the_last_request_after_rate_limit_retries(monkeypatch):
+    # Each refused request takes 2 s and the one that succeeds 0.5 s on a fake clock: chat() reports 0.5.
+    clock = [0.0]
+    reply = {"choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}]}
+
+    def http_json(url, payload=None, timeout=60, api_key=None):
+        clock[0] += 2 if len(calls) < 2 else 0.5
+        calls.append(url)
+        if len(calls) <= 2:
+            headers = email.message.Message()
+            headers["Retry-After"] = "3"
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", headers, io.BytesIO(b"slow down"))
+        return reply
+
+    calls = []
+    monkeypatch.setattr(llm_bench, "http_json", http_json)
+    monkeypatch.setattr(llm_bench, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    stop = RecordingStop()
+    text, _, _, error, seconds = llm_bench.chat(client("http://gpu-box/v1", stop), {"model": "test/model"})
+    assert (text, error, seconds) == ("hello", None, 0.5)
+    assert stop.waits == [3, 3]
+    assert len(calls) == 3
 
 
 def test_chat_rate_limit_without_retry_after_backs_off_then_fails(mock_server, monkeypatch, capsys):
@@ -252,10 +278,6 @@ def chat_with(server, stop):
     return llm_bench.chat(client(server.url, stop), {"model": "test/model", "messages": []})
 
 
-def http_date(seconds_from_now):
-    return email.utils.format_datetime(datetime.now(UTC) + timedelta(seconds=seconds_from_now), usegmt=True)
-
-
 @pytest.mark.parametrize(
     ("value", "want"),
     [
@@ -279,10 +301,21 @@ def test_retry_after_seconds(value, want):
     assert llm_bench.retry_after_seconds(headers) == want
 
 
-def test_retry_after_seconds_http_date_in_the_future():
+@pytest.mark.parametrize(("seconds_later", "want"), [(120, 120), (119.5, 120), (0.25, 1), (-30, 0)])
+def test_retry_after_seconds_http_date(monkeypatch, seconds_later, want):
+    # The date is a whole second; "now" is fixed so that a wait of a fraction of a second is rounded up.
+    date = datetime(2026, 12, 6, 12, 2, 0, tzinfo=UTC)
+    now = date - timedelta(seconds=seconds_later)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(llm_bench, "datetime", FixedClock)
     headers = email.message.Message()
-    headers["Retry-After"] = http_date(120)
-    assert 115 <= llm_bench.retry_after_seconds(headers) <= 121
+    headers["Retry-After"] = email.utils.format_datetime(date, usegmt=True)
+    assert llm_bench.retry_after_seconds(headers) == want
 
 
 def test_retry_after_seconds_without_headers():

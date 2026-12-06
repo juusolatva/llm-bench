@@ -765,7 +765,7 @@ def list_models(name, base, api_key):
     listed. IDs that aren't printable strings of at most MAX_MODEL_ID_CHARS characters are left out (with a
     message): they would break transcript paths, the results file or the summary."""
     try:
-        ids = [m["id"] for m in http_json(f"{base}/models", timeout=10, api_key=api_key)["data"]]
+        ids = [m["id"] for m in get_models(name, base, api_key)["data"]]
     except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError) as e:
         log(f"{name}: skipping, cannot list models at {base}/models: {e}", err=True)
         return []
@@ -777,6 +777,22 @@ def list_models(name, base, api_key):
             err=True,
         )
     return list(dict.fromkeys(valid))
+
+
+def get_models(label, base, api_key):
+    """The decoded reply to GET base/models (http_json), sent again after a wait (rate_limit_wait) while the server
+    refuses it with HTTP 429, like a chat request. Raises http_json's errors, the last HTTP 429 included. It runs
+    before the run starts, so nothing but Ctrl-C (KeyboardInterrupt) interrupts the waits."""
+    for delay in (*RATE_LIMIT_RETRY_DELAYS_S, None):
+        try:
+            return http_json(f"{base}/models", timeout=10, api_key=api_key)
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                raise
+            e.close()
+            if not rate_limit_wait(label, threading.Event(), retry_after_seconds(e.headers), delay):
+                raise
+    raise AssertionError("unreachable")
 
 
 def default_model_filter(model_id):
@@ -1722,6 +1738,9 @@ def server_reachable(base, api_key):
     try:
         http_json(f"{base}/models", timeout=10, api_key=api_key)
         return True
+    except urllib.error.HTTPError as e:  # an OSError too
+        e.close()
+        return e.code == 429  # rate limited: it answers, just not now
     except (OSError, ValueError, http.client.HTTPException):
         return False
 
@@ -1761,19 +1780,19 @@ def retry_after_seconds(headers):
     return max(0, math.ceil((when - datetime.now(UTC)).total_seconds()))
 
 
-def rate_limit_wait(client, retry_after, delay):
+def rate_limit_wait(label, stop, retry_after, delay):
     """Wait before resending a request the server refused with HTTP 429: retry_after seconds (its Retry-After) if
     given, else delay. Returns False without waiting if no retry is left (delay is None) or the server asks for more
-    than MAX_RETRY_AFTER_S; raises Interrupted if the run is interrupted while waiting."""
+    than MAX_RETRY_AFTER_S; raises Interrupted if the stop event (Ctrl-C) is set while waiting."""
     if delay is None:
-        log(f"{client.label}: rate limited; giving up after {len(RATE_LIMIT_RETRY_DELAYS_S)} retries", err=True)
+        log(f"{label}: rate limited; giving up after {len(RATE_LIMIT_RETRY_DELAYS_S)} retries", err=True)
         return False
     wait = delay if retry_after is None else retry_after
     if wait > MAX_RETRY_AFTER_S:
-        log(f"{client.label}: rate limited for {wait}s (Retry-After), over {MAX_RETRY_AFTER_S}s; giving up", err=True)
+        log(f"{label}: rate limited for {wait}s (Retry-After), over {MAX_RETRY_AFTER_S}s; giving up", err=True)
         return False
-    log(f"{client.label}: rate limited; retrying in {wait}s", err=True)
-    if client.stop.wait(wait):
+    log(f"{label}: rate limited; retrying in {wait}s", err=True)
+    if stop.wait(wait):
         raise Interrupted from None
     return True
 
@@ -1858,7 +1877,7 @@ def send_chat(client, payload):
         try:
             return request_chat(client, payload)
         except RateLimited as e:
-            if not rate_limit_wait(client, e.retry_after, delay):
+            if not rate_limit_wait(client.label, client.stop, e.retry_after, delay):
                 return e.result
     raise AssertionError("unreachable")
 
