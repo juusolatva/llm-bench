@@ -9,7 +9,7 @@
 
 A dependency-free benchmark for checking how well LLMs write and fix code. It sends 36 small programming and terminal tasks to every model on one or more OpenAI-compatible servers, extracts the code from each reply, and builds and tests it against a hidden harness inside a sandbox. When a solution fails, the build/test output is sent back so the model can try again.
 
-It works with any server that implements `GET /v1/models` and `POST /v1/chat/completions`, including Ollama, LM Studio, the llama.cpp server, vLLM and hosted OpenAI-compatible APIs.
+It works with any server that implements `GET /v1/models` and `POST /v1/chat/completions`, including Ollama, LM Studio, the llama.cpp server, vLLM and hosted OpenAI-compatible APIs (see [Hosted APIs](#hosted-apis)).
 
 ## Tasks
 
@@ -121,6 +121,23 @@ Endpoints are given as `[NAME=]URL`. `NAME` labels the endpoint in output files 
 - **One model at a time.** Models are benchmarked one after another. If the server keeps earlier models loaded, the next model may not fit in VRAM and run partly on the CPU, which only affects timing. Let the server evict old models: Ollama with `OLLAMA_MAX_LOADED_MODELS=1`, LM Studio with the auto-evict option for JIT-loaded models. Even then, a model loaded right after another one can end up partly outside VRAM if the old model's memory isn't free yet when the new one loads (seen with LM Studio on Windows): it then runs several times slower than when it's loaded first, from its first task on. `--before-model` avoids this by unloading everything before each model, e.g. `--before-model 'lms unload --all --host gpu-box'` with LM Studio's `lms` CLI (it comes with the LM Studio app; without it, a short script can do the same through LM Studio's REST API, where `GET /api/v1/models` lists the loaded instances and `POST /api/v1/models/unload` unloads one), or `sh -c 'lms unload --all --host gpu-box && sleep 10'` to also wait for the memory to be released.
 - **Thinking models.** `<think>…</think>` blocks are removed before code extraction, as is everything before a `</think>` without an opening tag (some chat templates put the opening tag in the prompt). `[THINK]…[/THINK]` counts the same. Tags inside a fenced code block are left alone, as part of the code. A reply that is only unfinished reasoning (an opening `<think>` that never closes, typically cut off at `--max-tokens`) counts as containing no code. Reasoning returned in a separate field is ignored, but its token count is recorded in `reasoning_tokens` when the server reports it. Reasoning tokens still count toward `--max-tokens`, so raise it if replies end with `finish_reason=length`.
 - **Code extraction.** The system prompt asks for exactly one fenced code block. If a reply has several, the blocks tagged with the task's language (for example ` ```python ` or ` ```py `) are the candidates, or all blocks if none is tagged that way. The last candidate is used, which is the fix when a reply quotes the original code first, unless it is less than half as long as the longest one (a usage example or a snippet after the full file); then the longest is used. A closing fence normally stands on its own line; one glued to the end of a code line (` x = 1``` `) closes the block only if no closing fence on its own line comes before the next opening fence, so a code line that ends in backticks doesn't cut the code short. Fences use backticks (`~~~` fences aren't recognized). A reply without a fenced block is used as is.
+
+### Hosted APIs
+
+Cloud models work like a local server when their provider offers an OpenAI-compatible API, as many providers and aggregators do. Give the provider's base URL with its path, a `NAME` for the output files, and the provider's API key in `LLM_BENCH_API_KEY`. For example, with the Gemini API (a key from Google AI Studio), or OpenRouter, which serves many providers' models with one key:
+
+```sh
+export LLM_BENCH_API_KEY=...   # the provider's API key
+./llm_bench.py gemini=https://generativelanguage.googleapis.com/v1beta/openai -m 'gemini-*-flash'
+./llm_bench.py openrouter=https://openrouter.ai/api/v1 -m 'anthropic/claude-*'
+```
+
+- **Choose models with `-m`.** Without it, every chat model the API lists is benchmarked, which can be hundreds on an aggregator.
+- **One provider per run.** The API key goes to every endpoint in the run, so endpoints of different providers would each receive the other's key. Run them one after another: each endpoint writes its own results file.
+- **Cost.** Every task costs up to `--attempts` requests per trial, and each model starts with a one-token warm-up and the context check, a prompt of about 25k tokens. Hosted models usually document a context well above that, so `--no-context-check` can save that prompt. Try a few tasks with `--task` first and check the token counts.
+- **Rate limits.** A request refused with `HTTP 429` is sent again after the wait its `Retry-After` header asks for, or else after 5, 15, 30, 60 and 120 seconds. Like the waits for an unreachable server, they count toward `seconds` (and so `sec` and `s/pass`) but not toward `tok/s`. If the server asks for more than 300 seconds (usually a spent daily quota) or the request is still refused after the last wait, the trial gets `finish_reason=http_429`, and 3 request errors in a row skip the rest of the model's trials; `--resume` runs those trials again later.
+- **What to compare.** Strong models may pass nearly every task, which leaves token use (`compl_tok`, `reason_tok`) and speed (`sec`, `s/pass`, `tok/s`) to tell them apart. Token counts are comparable with any other run. Times include the network and the provider's current load, so compare them between hosted runs made around the same time, use `--repeat` to see how much they vary, and don't compare them with local hardware. When the log shows rate-limit waits, `tok/s` is the fairer speed figure, since `sec` and `s/pass` include them. `load_seconds` is only the first request's latency.
+- **API keys, not subscriptions.** The benchmark needs an API key (pay as you go or a free API tier). Chat subscriptions and coding-agent CLIs that sign in with an account don't provide an OpenAI-compatible API.
 
 ## Output
 
