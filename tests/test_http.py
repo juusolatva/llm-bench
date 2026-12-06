@@ -360,7 +360,8 @@ def test_list_models_gives_up_when_still_rate_limited(mock_server, monkeypatch, 
     assert s.gets == ["/v1/models"] * 3  # the first request and 2 retries
     err = capsys.readouterr().err
     assert "m: rate limited; giving up after 2 retries" in err
-    assert "m: skipping, cannot list models" in err and "HTTP Error 429" in err
+    assert "m: skipping, cannot list models" in err
+    assert "HTTP Error 429" in err
 
 
 @pytest.mark.parametrize(("status", "reachable"), [(429, True), (500, False), (401, False)])
