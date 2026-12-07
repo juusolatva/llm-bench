@@ -113,7 +113,7 @@ def test_chat_rejects_an_invalid_finish_reason(mock_server, finish):
 def test_chat_replaces_lone_surrogates(mock_server):
     # JSON allows "\ud800", which Python can't write as UTF-8 to the transcript or the solution file.
     s = mock_server(replies=[Reply(body=b'{"choices": [{"message": {"content": "a\\ud800b"}}]}')])
-    text, finish, _, error, _ = chat(s)
+    text, finish, _, error, _, _ = chat(s)
     assert (text, finish, error) == ("a?b", None, None)
     text.encode()
 
@@ -141,8 +141,9 @@ def test_chat_timeout(mock_server):
 
 def test_chat_success(mock_server):
     s = mock_server(replies=["hello"])
-    text, finish, usage, error, seconds = chat(s)
+    text, finish, usage, error, seconds, reasoning = chat(s)
     assert (text, finish, usage, error) == ("hello", "stop", {"prompt_tokens": 10, "completion_tokens": 5}, None)
+    assert reasoning == ""  # none returned
     assert 0 < seconds < 5  # duration of the request
 
 
@@ -167,7 +168,7 @@ def test_chat_request_seconds_exclude_server_retry_waits(monkeypatch):
         monkeypatch.setattr(llm_bench, "http_json", flaky_http_json)
         monkeypatch.setattr(llm_bench, "server_reachable", lambda *a: False)
         monkeypatch.setattr(llm_bench, "SERVER_RETRY_DELAYS_S", (0.5,))
-        text, _, _, error, seconds = chat(s)
+        text, _, _, error, seconds, _ = chat(s)
     assert (text, error) == ("hello", None)
     assert seconds < 0.4  # the 0.5 s wait for the server isn't part of the request
 
@@ -204,7 +205,7 @@ def rate_limited(retry_after=None):
 def test_chat_retries_a_rate_limited_request_after_retry_after(mock_server, capsys):
     s = mock_server(replies=[rate_limited("7"), rate_limited("1.2"), "hello"])
     stop = RecordingStop()
-    text, _, _, error, _ = chat_with(s, stop)
+    text, _, _, error, _, _ = chat_with(s, stop)
     assert (text, error) == ("hello", None)
     assert stop.waits == [7, 2]  # Retry-After rounded up
     assert len(s.requests) == 3
@@ -231,7 +232,7 @@ def test_chat_seconds_are_the_last_request_after_rate_limit_retries(monkeypatch)
     monkeypatch.setattr(llm_bench, "http_json", http_json)
     monkeypatch.setattr(llm_bench, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     stop = RecordingStop()
-    text, _, _, error, seconds = llm_bench.chat(client("http://gpu-box/v1", stop), {"model": "test/model"})
+    text, _, _, error, seconds, _ = llm_bench.chat(client("http://gpu-box/v1", stop), {"model": "test/model"})
     assert (text, error, seconds) == ("hello", None, 0.5)
     assert stop.waits == [3, 3]
     assert len(calls) == 3
@@ -321,3 +322,86 @@ def test_retry_after_seconds_http_date(monkeypatch, seconds_later, want):
 
 def test_retry_after_seconds_without_headers():
     assert llm_bench.retry_after_seconds(None) is None
+
+
+def message_reply(message, **fields):
+    """A scripted chat completion reply with message (a dict) as its message and fields at its top level."""
+    return Reply(body=json.dumps({"choices": [{"message": message, "finish_reason": "stop"}], **fields}).encode())
+
+
+@pytest.mark.parametrize(
+    ("message", "want"),
+    [
+        ({"content": "x", "reasoning_content": "think"}, "think"),  # LM Studio, llama.cpp server
+        ({"content": "x", "reasoning": "think"}, "think"),  # vLLM, OpenRouter
+        ({"content": "x", "reasoning_content": "", "reasoning": "think"}, "think"),
+        ({"content": "x", "reasoning_content": "a\ud800b"}, "a?b"),  # written to the transcript as UTF-8
+        ({"content": "x"}, ""),
+        ({"content": "x", "reasoning": {"text": "think"}}, ""),  # not a string: ignored, the reply still counts
+        ({"content": "x", "reasoning_content": None, "reasoning": 5}, ""),
+    ],
+)
+def test_chat_returns_the_reasoning_beside_the_content(mock_server, message, want):
+    s = mock_server(replies=[message_reply(message)])
+    text, finish, _, error, _, reasoning = chat(s)
+    assert (text, finish, error, reasoning) == ("x", "stop", None, want)
+    reasoning.encode()
+
+
+SERVED = frozenset(
+    {
+        "test/model",
+        "test/model@q4_k_m",
+        "test/model-2507",
+        "test/model-2024-08-06",
+        "test/model-20250929",
+        "test/model-\u0662\u0660\u0662\u0665\u0660\u0669\u0662\u0669",
+        "other/model",
+    }
+)
+
+
+def chat_served(server, served=SERVED):
+    """chat() for test/model on an endpoint that lists served."""
+    client = llm_bench.ModelClient("label", server.url, "test/model", opts(), threading.Event(), served)
+    return llm_bench.chat(client, {"model": "test/model", "messages": []})
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        "other/model",
+        "test/model@q4_k_m",
+        "test/model-2507",
+        "test/model-\u0662\u0660\u0662\u0665\u0660\u0669\u0662\u0669",  # a date only in non-ASCII digits
+    ],
+)
+def test_chat_reply_from_another_listed_model_is_wrong_model(mock_server, capsys, named):
+    # LM Studio answers a request for a model it no longer has with whichever model is loaded, and says so in the
+    # reply's "model". A variant of the requested model (another quantization or version) is another model too.
+    s = mock_server(replies=[message_reply({"content": "x"}, model=named)])
+    assert chat_served(s)[:4] == ("", None, {}, "wrong_model")
+    assert f"label: the server answered with another model, {named}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        "test/model",
+        "test/model-2024-08-06",  # a dated snapshot of the requested alias (OpenAI)
+        "test/model-20250929",  # the same in another date format (Anthropic)
+        "provider/internal-name",  # not a listed model: hosted APIs often answer with a name of their own
+        "",
+        None,
+        5,
+        ["other/model"],  # not hashable: mustn't break the lookup
+    ],
+)
+def test_chat_accepts_reply_names_that_are_not_another_listed_model(mock_server, named):
+    s = mock_server(replies=[message_reply({"content": "x"}, model=named)])
+    assert chat_served(s)[:4] == ("x", "stop", {}, None)
+
+
+def test_chat_without_listed_models_accepts_any_name(mock_server):
+    s = mock_server(replies=[message_reply({"content": "x"}, model="other/model")])
+    assert chat_served(s, frozenset())[:4] == ("x", "stop", {}, None)

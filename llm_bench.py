@@ -6,7 +6,8 @@ Works with any server exposing /v1/models and /v1/chat/completions (Ollama, LM S
 llama.cpp server, vLLM, ...). Generated code is built and run against a hidden test harness per task.
 Tasks are loaded from tasks/<lang>/<task>/ next to this script (see load_tasks).
 Output: results_<endpoint>.csv (one row per trial: one model on one task) and
-runs/<endpoint>/<model>/<task>/<config>/repeat_<r>/attempt_<n>/ (response.md = raw model reply, log.txt = build/test output).
+runs/<endpoint>/<model>/<task>/<config>/repeat_<r>/attempt_<n>/ (response.md = raw model reply,
+reasoning.md = reasoning returned beside it, log.txt = build/test output).
 Requires Linux, bubblewrap, a user systemd manager with cgroup v2 limits, and
 toolchains on PATH: python3, gcc, g++, rustc, go, node + tsc, bash (+ coreutils/findutils; GNU diffutils, grep, sed
 and gawk for terminal tasks; binutils nm and an x86-64 gcc for assembly tasks).
@@ -53,7 +54,9 @@ from typing import NamedTuple
 BENCH_VERSION = "0.7.0"
 # Defaults for the command-line options (see --help).
 DEFAULT_TIMEOUT_S = 1800  # per request: ~max tokens / slowest model's tok/s (at long context) + load time
-DEFAULT_MAX_TOKENS = 16384  # worst-case prompt (~9k tokens) + max tokens must fit in the context window
+# The largest that fits a 32k context: with DEFAULT_ATTEMPTS, context_needed() is 32768 (a ~9k-token worst-case prompt
+# with feedback + max tokens).
+DEFAULT_MAX_TOKENS = 23768
 DEFAULT_ATTEMPTS = 3  # 1 = no feedback; N = initial attempt + N-1 attempts with build/test feedback
 MAX_MODEL_ERRORS = 3  # skip the rest of a model after this many request errors in a row
 SERVER_RETRY_DELAYS_S = (10, 30, 60)  # waits before retrying while the server is unreachable, then give up
@@ -75,6 +78,10 @@ CONTEXT_CALIBRATION_WORDS = 2000  # filler words used to measure the tokenizer's
 # and the lower bound also caps the size of the filler prompt built from them.
 CONTEXT_TOKENS_PER_WORD = (0.5, 10)
 CONTEXT_TOLERANCE = 0.95  # reported prompt tokens below this share of the expected count = truncated
+# The full-size prompt stays this share below the need, and leaves room for the probe's completion token, so a context
+# that just holds the need isn't refused when the calibration (a different, shorter random sample of filler words)
+# underestimates the tokens per word. Well inside CONTEXT_TOLERANCE, so truncation is still told apart.
+CONTEXT_CHECK_MARGIN = 0.02
 FEEDBACK_CHARS = 6000  # max characters of failing build/test output sent back to the model
 CMD_TIMEOUT_S = 60
 SANDBOX_MEMORY_BYTES = 2 * 1024**3
@@ -1799,13 +1806,15 @@ def rate_limit_wait(label, stop, retry_after, delay):
 
 class ModelClient(NamedTuple):
     """Where one model's requests go and how: the label its log lines start with, the endpoint's base URL, the
-    model ID, the run options (timeout, API key, request parameters, ...) and the event Ctrl-C sets."""
+    model ID, the run options (timeout, API key, request parameters, ...), the event Ctrl-C sets and the model IDs
+    the endpoint lists (to recognize a reply from another of them, see other_model)."""
 
     label: str
     base: str
     model: str
     opts: object
     stop: threading.Event
+    served: frozenset = frozenset()
 
 
 def connection_lost(client, e, delay):
@@ -1830,38 +1839,83 @@ def checked_type(value, kind, name):
     return value
 
 
+# Message fields that carry the reasoning a server returns beside the content (which one depends on the server).
+REASONING_FIELDS = ("reasoning_content", "reasoning")
+# What may follow the requested model ID in a reply's model name from the same model: nothing, or the date of a
+# snapshot the alias points to (gpt-4o -> gpt-4o-2024-08-06, claude-sonnet-4-5 -> claude-sonnet-4-5-20250929). Only a
+# full date: shorter numbers are often other models (qwen3-4b -> qwen3-4b-2507). ASCII digits only (re.ASCII).
+SAME_MODEL_SUFFIX = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|-\d{8})?", re.ASCII)
+
+
+def request_failed(error, seconds):
+    """chat()'s result for a request that failed with error (its finish reason) after seconds."""
+    return "", None, {}, error, seconds, ""
+
+
+def reply_reasoning(message):
+    """The reasoning a reply's message returns beside its content (REASONING_FIELDS), or "". It's only saved in the
+    transcript, so a field that isn't a string is ignored instead of failing the reply."""
+    for field in REASONING_FIELDS:
+        value = message.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def reply_fields(resp):
-    """The text, finish reason and usage of a decoded chat completion reply. Raises KeyError, IndexError, TypeError
-    or AttributeError if it doesn't have the expected shape."""
+    """The text, finish reason, usage and reasoning of a decoded chat completion reply. Raises KeyError, IndexError,
+    TypeError or AttributeError if it doesn't have the expected shape."""
     choice = resp["choices"][0]
-    text = checked_type(choice["message"].get("content") or "", str, "content")
+    message = choice["message"]
+    text = checked_type(message.get("content") or "", str, "content")
     usage = checked_type(resp.get("usage") or {}, dict, "usage")
     finish = choice.get("finish_reason")
     if finish is not None and not valid_label(finish, MAX_FINISH_REASON_CHARS):
         raise TypeError(f"finish_reason isn't a printable string of at most {MAX_FINISH_REASON_CHARS} characters")
-    return text, finish, valid_counts(usage)
+    return text, finish, valid_counts(usage), reply_reasoning(message)
 
 
-def parse_reply(label, resp, seconds):
-    """chat()'s result for a decoded chat completion reply: its text, finish reason and usage, or "bad_response"
-    if it doesn't have the expected shape."""
+def other_model(client, resp):
+    """The model a decoded reply names if that is another model the endpoint lists (client.served), not the
+    requested one or a dated snapshot of it; otherwise None. Some servers answer a request for a model they no
+    longer have with whichever model is loaded. Other names (a provider's internal ID, or none) aren't checked:
+    hosted APIs often answer with a name of their own."""
+    named = resp.get("model")
+    if not isinstance(named, str) or named not in client.served:
+        return None
+    if named.startswith(client.model) and SAME_MODEL_SUFFIX.fullmatch(named[len(client.model) :]):
+        return None
+    return named
+
+
+def utf8_safe(text):
+    """text with lone surrogates (which JSON can carry as "\\ud800") replaced: they can't be written to a file."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def parse_reply(client, resp, seconds):
+    """chat()'s result for a decoded chat completion reply: its text, finish reason, usage and reasoning,
+    "bad_response" if it doesn't have the expected shape, or "wrong_model" if another model answered."""
     try:
-        text, finish, usage = reply_fields(resp)
+        text, finish, usage, reasoning = reply_fields(resp)
     except (KeyError, IndexError, TypeError, AttributeError) as e:
-        log(f"{label}: bad response: {type(e).__name__}: {e}: {json.dumps(resp)[:300]}", err=True)
-        return "", None, {}, "bad_response", seconds
-    # JSON can carry lone surrogates ("\ud800"), which can't be written to the transcript or the solution file.
-    text = text.encode("utf-8", errors="replace").decode("utf-8")
-    return text, finish, usage, None, seconds
+        log(f"{client.label}: bad response: {type(e).__name__}: {e}: {json.dumps(resp)[:300]}", err=True)
+        return request_failed("bad_response", seconds)
+    other = other_model(client, resp)
+    if other:
+        log(f"{client.label}: the server answered with another model, {other}", err=True)
+        return request_failed("wrong_model", seconds)
+    return utf8_safe(text), finish, usage, None, seconds, utf8_safe(reasoning)
 
 
 def chat(client, payload):
-    """POST one chat completion for client (a ModelClient). Returns (text, finish_reason, usage, error, seconds);
-    seconds is the duration of the last HTTP request alone, without the waits for an unreachable or rate-limiting
-    server. error is None for a usable reply; otherwise it is the row's finish_reason for a failure that is the
-    model's (or its loader's) problem rather than the server's: "timeout", "http_<code>", "bad_response"
-    or "disconnected". A request refused with HTTP 429 is sent again after a wait (rate_limit_wait), up to
-    len(RATE_LIMIT_RETRY_DELAYS_S) times, before it fails as "http_429". If the server itself is unreachable,
+    """POST one chat completion for client (a ModelClient). Returns (text, finish_reason, usage, error, seconds,
+    reasoning); seconds is the duration of the last HTTP request alone, without the waits for an unreachable or
+    rate-limiting server, and reasoning is the reasoning returned beside the text ("" if none). error is None for a
+    usable reply; otherwise it is the row's finish_reason for a failure that is the model's (or its loader's)
+    problem rather than the server's: "timeout", "http_<code>", "bad_response", "disconnected" or "wrong_model"
+    (the reply came from another model the endpoint lists). A request refused with HTTP 429 is sent again after a
+    wait (rate_limit_wait), up to len(RATE_LIMIT_RETRY_DELAYS_S) times, before it fails as "http_429". If the server itself is unreachable,
     wait and retry the same request; raise ServerDown when it stays down, Interrupted if the run is interrupted while waiting or during the request:
     Ctrl-C may also have stopped a server started from the same terminal, so an error then says nothing about
     the model, and a row written after Ctrl-C could land after the summary."""
@@ -1886,7 +1940,7 @@ def http_error_result(label, e, seconds):
     """chat()'s result for the HTTP error reply e, which took seconds; raises RateLimited for HTTP 429."""
     with e:  # closes the connection whatever happens to the exception
         log(f"{label}: HTTP {e.code}: {http_error_detail(e) or e.reason}", err=True)
-    result = "", None, {}, f"http_{e.code}", seconds
+    result = request_failed(f"http_{e.code}", seconds)
     if e.code == 429:
         raise RateLimited(result, retry_after_seconds(e.headers))
     return result
@@ -1903,20 +1957,20 @@ def request_chat(client, payload):
             return http_error_result(label, e, time.monotonic() - t0)
         except TimeoutError:  # raised directly only while waiting for the reply: the model was too slow
             log(f"{label}: no reply within {opts.timeout}s", err=True)
-            return "", None, {}, "timeout", time.monotonic() - t0
+            return request_failed("timeout", time.monotonic() - t0)
         except (OSError, http.client.HTTPException) as e:
             if connection_lost(client, e, delay):
-                return "", None, {}, "disconnected", time.monotonic() - t0
+                return request_failed("disconnected", time.monotonic() - t0)
             continue
         except ValueError as e:  # invalid JSON, truncated body or a reply over MAX_RESPONSE_BYTES
             log(f"{label}: bad response: {e}", err=True)
-            return "", None, {}, "bad_response", time.monotonic() - t0
-        return parse_reply(label, resp, time.monotonic() - t0)
+            return request_failed("bad_response", time.monotonic() - t0)
+        return parse_reply(client, resp, time.monotonic() - t0)
     raise AssertionError("unreachable")
 
 
 # Request-level failures that count towards MAX_MODEL_ERRORS.
-MODEL_ERRORS = ("bad_response", "disconnected")
+MODEL_ERRORS = ("bad_response", "disconnected", "wrong_model")
 
 
 def reasoning_tokens(usage):
@@ -1962,6 +2016,19 @@ def check_reply(task, text, adir):
     return passed, stage, fail_cmd, fail_out
 
 
+REASONING_CUT_MARKER = "\n\n[reasoning cut at {limit} characters]\n"
+
+
+def save_reasoning(adir, reasoning):
+    """Save the reasoning a reply returned beside its content as adir/reasoning.md, cut to MAX_CONTENT_CHARS. It
+    only documents the attempt (e.g. whether a reply cut off at --max-tokens was looping) and never affects it."""
+    if not reasoning:
+        return
+    if len(reasoning) > MAX_CONTENT_CHARS:
+        reasoning = reasoning[:MAX_CONTENT_CHARS] + REASONING_CUT_MARKER.format(limit=MAX_CONTENT_CHARS)
+    (adir / "reasoning.md").write_text(reasoning, encoding="utf-8")
+
+
 class Trial:
     """One trial: all attempts of one task for the model of client (a ModelClient), transcripts under taskdir."""
 
@@ -1989,10 +2056,13 @@ class Trial:
     def attempt(self, attempt):
         """Send the conversation so far, then build and test the code in the reply. Returns whether another attempt
         follows, with the failure as feedback."""
-        text = self.request(attempt)
-        if text is None:
+        reply = self.request(attempt)
+        if reply is None:
             return False
-        passed, stage, fail_cmd, fail_out = check_reply(self.task, text, self.taskdir / f"attempt_{attempt}")
+        text, reasoning = reply
+        adir = self.taskdir / f"attempt_{attempt}"
+        passed, stage, fail_cmd, fail_out = check_reply(self.task, text, adir)
+        save_reasoning(adir, reasoning)
         if self.client.stop.is_set():  # Ctrl-C may have stopped its sandbox: the result says nothing about the solution
             raise Interrupted
         self.result["fail_stage"] = stage
@@ -2009,7 +2079,7 @@ class Trial:
 
     def request(self, attempt):
         """Send the conversation so far and add the reply's finish reason, usage and time to the result. Returns the
-        reply's text, or None if the request failed or the reply is too long: either ends the trial."""
+        reply's (text, reasoning), or None if the request failed or the reply is too long: either ends the trial."""
         client, opts, result = self.client, self.client.opts, self.result
         if client.stop.is_set():
             raise Interrupted
@@ -2017,7 +2087,7 @@ class Trial:
         log(f"{client.label}: attempt {attempt}/{opts.attempts}, waiting for response...", err=True)
         t0 = time.monotonic()
         try:
-            text, finish, usage, error, request_seconds = chat(client, payload)
+            text, finish, usage, error, request_seconds, reasoning = chat(client, payload)
         finally:
             result["seconds"] += time.monotonic() - t0  # all waiting, including for an unreachable server
         result["attempts"] = attempt
@@ -2030,7 +2100,7 @@ class Trial:
             log(f"{client.label}: response exceeds {MAX_CONTENT_CHARS} chars", err=True)
             result["finish_reason"], result["fail_stage"] = "oversized", "request"
             return None
-        return text
+        return text, reasoning
 
 
 def context_needed(opts):
@@ -2055,7 +2125,7 @@ def filler(words):
 
 
 def probe(client, content):
-    """Send a one-token request (warm-up and context check); returns chat()'s (text, finish, usage, error, seconds)."""
+    """Send a one-token request (warm-up and context check); returns chat()'s result."""
     payload = {
         **client.opts.params,
         "model": client.model,
@@ -2084,7 +2154,7 @@ def tokens_per_word(client, base_tokens):
     """The first step of check_context: (tokens per filler word, None), measured with a prompt of
     CONTEXT_CALIBRATION_WORDS filler words, or (None, check_context's result) if that can't be measured."""
     label, need = client.label, context_needed(client.opts)
-    _, _, usage, error, _ = probe(client, CONTEXT_CHECK_PREFIX + filler(CONTEXT_CALIBRATION_WORDS))
+    usage, error = probe(client, CONTEXT_CHECK_PREFIX + filler(CONTEXT_CALIBRATION_WORDS))[2:4]
     sample_tokens = usage.get("prompt_tokens")
     if error and error.startswith("http_"):  # even the short calibration prompt doesn't fit
         log(
@@ -2126,10 +2196,11 @@ def check_full_context(client, base_tokens, per_word):
     """The second step of check_context: send a prompt of the needed size and compare the prompt tokens the server
     reports with the expected count."""
     label, need = client.label, context_needed(client.opts)
-    words = math.ceil((need - base_tokens) / per_word)
+    target = need * (1 - CONTEXT_CHECK_MARGIN) - 1  # prompt tokens; the probe's reply takes one more
+    words = max(1, math.floor((target - base_tokens) / per_word))
     expected = base_tokens + per_word * words
     log(f"{label}: checking that the context holds {need} tokens...", err=True)
-    _, _, usage, error, _ = probe(client, CONTEXT_CHECK_PREFIX + filler(words))
+    usage, error = probe(client, CONTEXT_CHECK_PREFIX + filler(words))[2:4]
     if error and not error.startswith("http_"):  # no answer to judge (timeout, dropped connection, bad reply)
         log(f"{label}: warning: can't check the context size (the {need}-token prompt failed: {error})", err=True)
         return "unchecked"
@@ -2163,7 +2234,7 @@ def prepare_model(client):
     context size unless disabled. Returns (load_seconds, context, error)."""
     log(f"{client.label}: loading...", err=True)
     t0 = time.monotonic()
-    _, _, usage, error, _ = probe(client, "Reply with OK.")
+    usage, error = probe(client, "Reply with OK.")[2:4]
     load_seconds = round(time.monotonic() - t0, 2)
     if error:
         return load_seconds, "unchecked", error
@@ -2357,7 +2428,7 @@ TOKEN_FIELDS = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 
 FLOAT_FIELDS = ("seconds", "load_seconds")
 # Trials with these finish reasons failed for reasons outside the model's reply; --resume runs them again (apart from
 # trials skipped by --max-length-finishes, see is_finished).
-RETRY_FINISHES = ("bad_response", "disconnected", "skipped")
+RETRY_FINISHES = ("bad_response", "disconnected", "wrong_model", "skipped")
 
 
 def token_count(cell, empty):
@@ -2461,13 +2532,15 @@ def is_finished(row):
 
 
 class Endpoint(NamedTuple):
-    """One endpoint to benchmark: its name, base URL and the models to run, its results CSV and transcript directory."""
+    """One endpoint to benchmark: its name, base URL and the models to run, its results CSV and transcript directory,
+    and every model ID it lists (ModelClient.served)."""
 
     name: str
     base: str
     models: list
     results: Path
     runs_dir: Path
+    served: frozenset = frozenset()
 
 
 class Run(NamedTuple):
@@ -2560,7 +2633,7 @@ class EndpointRun:
             return
         if len(todo) < total:
             log(f"{name}/{model}: resuming, {len(todo)} of {total} trial(s) to go", err=True)
-        client = ModelClient(f"{name}/{model}", self.endpoint.base, model, opts, self.stop)
+        client = ModelClient(f"{name}/{model}", self.endpoint.base, model, opts, self.stop, self.endpoint.served)
         if opts.before_model:
             env = {"LLM_BENCH_ENDPOINT": name, "LLM_BENCH_URL": client.base, "LLM_BENCH_MODEL": model}
             run_before_model(client.label, opts.before_model, env, self.stop)
@@ -2576,18 +2649,23 @@ class EndpointRun:
         --max-tokens (skip_reason)."""
         model_errors = 0  # consecutive trials that ended in a request error
         length_finishes = 0  # trials whose last reply hit --max-tokens
+        finish = None  # the last trial's finish reason
         for i, task in enumerate(todo):
-            reason = self.skip_reason(model_errors, length_finishes)
+            reason = self.skip_reason(model_errors, length_finishes, finish)
             if reason:
                 self.skip_rest(client.model, todo[i:], reason, model_info)
                 return
             result = self.run_trial(client, model_dir, task)
-            model_errors = model_errors + 1 if is_model_error(result["finish_reason"]) else 0
-            length_finishes += result["finish_reason"] == "length"
+            finish = result["finish_reason"]
+            model_errors = model_errors + 1 if is_model_error(finish) else 0
+            length_finishes += finish == "length"
             self.record(client.model, task, result, model_info)
 
-    def skip_reason(self, model_errors, length_finishes):
-        """Why to skip the model's remaining trials, as skip_rest's (why, finish reason, fail stage), or None."""
+    def skip_reason(self, model_errors, length_finishes, finish):
+        """Why to skip the model's remaining trials, as skip_rest's (why, finish reason, fail stage), or None.
+        finish is the last trial's finish reason: after a reply from another model, the requested one is gone."""
+        if finish == "wrong_model":
+            return "the server answered with another model", "skipped", "request"
         if model_errors >= MAX_MODEL_ERRORS:
             return f"{model_errors} request errors in a row", "skipped", "request"
         limit = self.opts.max_length_finishes
@@ -3548,15 +3626,16 @@ def select_models(ids, patterns):
 
 
 def plan_models(args, endpoints):
-    """Map endpoint name -> models to benchmark (--model patterns, or the default filter); endpoints
-    with no selected model are left out. Warns about --model patterns that match no model."""
+    """Map endpoint name -> (models to benchmark (--model patterns, or the default filter), every model ID it lists);
+    endpoints with no selected model are left out. Warns about --model patterns that match no model."""
     plan = {}
     for name, base in endpoints.items():
-        models = select_models(list_models(name, base, args.api_key), args.model)
+        served = list_models(name, base, args.api_key)
+        models = select_models(served, args.model)
         if models:
-            plan[name] = models
+            plan[name] = models, frozenset(served)
             log(f"{name} ({base}): {len(models)} model(s): {', '.join(models)}", err=True)
-    for p in unmatched_patterns(args.model, [m for models in plan.values() for m in models]):
+    for p in unmatched_patterns(args.model, [m for models, _ in plan.values() for m in models]):
         log(f"warning: pattern {p!r} matched no model", err=True)
     return plan
 
@@ -3635,7 +3714,9 @@ def plan_endpoints(args, endpoint_urls):
             err=True,
         )
     outputs = output_paths(args, plan)
-    return [Endpoint(name, endpoint_urls[name], models, *outputs[name]) for name, models in plan.items()]
+    return [
+        Endpoint(name, endpoint_urls[name], models, *outputs[name], served) for name, (models, served) in plan.items()
+    ]
 
 
 @contextlib.contextmanager

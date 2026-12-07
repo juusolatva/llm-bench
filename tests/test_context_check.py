@@ -1,6 +1,8 @@
 """The context size check before a model's trials."""
 
 import json
+import threading
+from types import SimpleNamespace
 
 import pytest
 from conftest import TASKS, Reply, opts, run_endpoint
@@ -28,7 +30,8 @@ def test_context_check(mock_server, tmp_path, server, options, context):
     if context == "ok":
         need = llm_bench.context_needed(opts(**options))
         assert len(s.probes) == 3
-        assert 10 + len(s.probes[2]["messages"][0]["content"].split()) >= 0.99 * need  # mock: 1 token per word
+        prompt_tokens = 10 + len(s.probes[2]["messages"][0]["content"].split())  # mock: 1 token per word
+        assert 0.97 * need <= prompt_tokens <= need - 1  # room for the probe's completion token
 
 
 def probe_usage(prompt_tokens):
@@ -101,3 +104,26 @@ def test_context_check_disabled(mock_server, tmp_path):
     (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1], context_check=False)
     assert row["context"] == "unchecked"
     assert len(s.probes) == 1
+
+
+def test_full_size_prompt_leaves_room_for_the_probe_reply(monkeypatch):
+    # Servers that refuse a prompt plus max_tokens over their context (vLLM, the llama.cpp server) must accept the
+    # full-size prompt plus the probe's completion token when their context holds exactly the need, even with an
+    # exact tokens-per-word estimate (here 1 token per filler word on top of a 10-token base).
+    client = llm_bench.ModelClient("label", "http://gpu-box/v1", "test/model", opts(max_tokens=5000), threading.Event())
+    need = llm_bench.context_needed(client.opts)
+
+    def probe(client, content):
+        tokens = 10 + len(content.removeprefix(llm_bench.CONTEXT_CHECK_PREFIX).split())
+        if tokens + 1 > need:
+            return llm_bench.request_failed("http_400", 0.1)
+        return "", "length", {"prompt_tokens": tokens, "completion_tokens": 1}, None, 0.1, ""
+
+    monkeypatch.setattr(llm_bench, "probe", probe)
+    assert llm_bench.check_full_context(client, 10, 1.0) == "ok"
+
+
+def test_default_max_tokens_fill_a_32k_context():
+    # The default --max-tokens is the largest whose context need, with the default attempts, fits 32768 tokens.
+    defaults = SimpleNamespace(attempts=llm_bench.DEFAULT_ATTEMPTS, max_tokens=llm_bench.DEFAULT_MAX_TOKENS)
+    assert llm_bench.context_needed(defaults) == 32768
