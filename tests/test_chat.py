@@ -355,6 +355,7 @@ SERVED = frozenset(
         "test/model-2507",
         "test/model-2024-08-06",
         "test/model-20250929",
+        "test/model-\u0662\u0660\u0662\u0665\u0660\u0669\u0662\u0669",
         "other/model",
     }
 )
@@ -366,7 +367,15 @@ def chat_served(server, served=SERVED):
     return llm_bench.chat(client, {"model": "test/model", "messages": []})
 
 
-@pytest.mark.parametrize("named", ["other/model", "test/model@q4_k_m", "test/model-2507"])
+@pytest.mark.parametrize(
+    "named",
+    [
+        "other/model",
+        "test/model@q4_k_m",
+        "test/model-2507",
+        "test/model-\u0662\u0660\u0662\u0665\u0660\u0669\u0662\u0669",  # a date only in non-ASCII digits
+    ],
+)
 def test_chat_reply_from_another_listed_model_is_wrong_model(mock_server, capsys, named):
     # LM Studio answers a request for a model it no longer has with whichever model is loaded, and says so in the
     # reply's "model". A variant of the requested model (another quantization or version) is another model too.

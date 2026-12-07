@@ -1843,8 +1843,8 @@ def checked_type(value, kind, name):
 REASONING_FIELDS = ("reasoning_content", "reasoning")
 # What may follow the requested model ID in a reply's model name from the same model: nothing, or the date of a
 # snapshot the alias points to (gpt-4o -> gpt-4o-2024-08-06, claude-sonnet-4-5 -> claude-sonnet-4-5-20250929). Only a
-# full date: shorter numbers are often other models (qwen3-4b -> qwen3-4b-2507).
-SAME_MODEL_SUFFIX = re.compile(r"(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8})?")
+# full date: shorter numbers are often other models (qwen3-4b -> qwen3-4b-2507). ASCII digits only (re.ASCII).
+SAME_MODEL_SUFFIX = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|-\d{8})?", re.ASCII)
 
 
 def request_failed(error, seconds):
