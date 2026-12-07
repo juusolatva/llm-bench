@@ -73,7 +73,7 @@ uv run --locked --no-build --group dev pytest
   - task loading and the built-in task set's consistency: `test_tasks.py`;
   - the CLI: `test_cli.py`;
   - the sandbox's command line (`bwrap_command()`, `sandbox_command()`) and the cgroup guard: `test_sandbox_command.py`; `run_cmd`'s process handling and the Go cache setup with a stand-in for the sandbox: `test_run_cmd.py`; `run_task` with `run_cmd` stubbed: `test_run_task.py`; toolchain checks: `test_toolchains.py`;
-  - the HTTP client and model listing: `test_http.py`; request handling (`chat()` failure classification: HTTP errors, malformed or truncated replies, dropped connections, timeouts, server down; retries of rate-limited requests and `Retry-After` parsing): `test_chat.py`;
+  - the HTTP client and model listing: `test_http.py`; request handling (`chat()` failure classification: HTTP errors, malformed or truncated replies, replies from another model, dropped connections, timeouts, server down; retries of rate-limited requests and `Retry-After` parsing; the reasoning returned beside the content): `test_chat.py`;
   - the per-endpoint loop against the mock server: `test_endpoint.py`, `test_context_check.py`, `test_before_model.py`;
   - whole `main()` runs with the sandbox check and `run_cmd` stubbed: `test_main.py`. Replies with code only reach the stubbed `run_cmd`.
 - `tests/test_reference.py`: every built-in task has a reference solution (no sandbox needed) and it passes the task's harness (marker `sandbox`; the session-scoped `go_cache` fixture in `tests/conftest.py` warms the Go build cache once, which takes about a minute, and Go tests in `tests/test_e2e.py` that call `run_task()` directly reuse it).

@@ -1,6 +1,7 @@
 """The context size check before a model's trials."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from conftest import TASKS, Reply, opts, run_endpoint
@@ -101,3 +102,9 @@ def test_context_check_disabled(mock_server, tmp_path):
     (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1], context_check=False)
     assert row["context"] == "unchecked"
     assert len(s.probes) == 1
+
+
+def test_default_max_tokens_fill_a_32k_context():
+    # The default --max-tokens is the largest whose context need, with the default attempts, fits 32768 tokens.
+    defaults = SimpleNamespace(attempts=llm_bench.DEFAULT_ATTEMPTS, max_tokens=llm_bench.DEFAULT_MAX_TOKENS)
+    assert llm_bench.context_needed(defaults) == 32768

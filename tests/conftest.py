@@ -286,7 +286,10 @@ def run_endpoint(server, tmp_path, models=("test/model",), tasks=TASKS, **kwargs
 
 
 def endpoint(server, tmp_path, models=("test/model",), results="results.csv"):
-    return llm_bench.Endpoint("m", server.url, list(models), tmp_path / results, tmp_path / "runs")
+    """The Endpoint of server running models; it serves (lists) all of server.models."""
+    return llm_bench.Endpoint(
+        "m", server.url, list(models), tmp_path / results, tmp_path / "runs", frozenset(server.models)
+    )
 
 
 def read_csv(path):

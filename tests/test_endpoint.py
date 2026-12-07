@@ -371,8 +371,8 @@ def test_usage_seconds_use_the_request_time_from_chat(monkeypatch, mock_server, 
 
     def chat_with_slow_server(*args):  # 0.3 s of waiting for the server around a request it says took 0.0004 s
         time.sleep(0.3)
-        text, finish, usage, error, _ = real_chat(*args)
-        return text, finish, usage, error, 0.0004
+        text, finish, usage, error, _, reasoning = real_chat(*args)
+        return text, finish, usage, error, 0.0004, reasoning
 
     s = mock_server(replies=[usage_reply()])
     monkeypatch.setattr(llm_bench, "chat", chat_with_slow_server)
@@ -398,3 +398,56 @@ def test_durations_ignore_wall_clock_changes(monkeypatch, mock_server, tmp_path)
         0 <= row["usage_seconds"] <= row["seconds"] + 0.005 < 5
     )  # seconds is rounded to 0.01 s, usage_seconds to 0.1 ms
     assert 0 <= row["load_seconds"] < 5
+
+
+def reasoning_reply(reasoning, text="", finish="stop", **fields):
+    message = {"content": text, "reasoning_content": reasoning}
+    return Reply(body=json.dumps({"choices": [{"message": message, "finish_reason": finish}], **fields}).encode())
+
+
+def test_reasoning_is_saved_beside_the_reply(mock_server, tmp_path):
+    # A reply cut off at --max-tokens is often reasoning only: the transcript keeps it, to tell loops from long
+    # reasoning, while the reply itself (no code) is scored as before.
+    s = mock_server(replies=[reasoning_reply("step 1\nstep 2", finish="length"), ""])
+    rows = run_endpoint(s, tmp_path, tasks=TASKS[:2])
+    assert [(r["finish_reason"], r["fail_stage"]) for r in rows] == [("length", "no_code"), ("stop", "no_code")]
+    first, second = (tmp_path / f"runs/{MODEL_DIR}/{t}/cfg/repeat_1/attempt_1" for t in ("py_t0", "py_t1"))
+    assert (first / "reasoning.md").read_text() == "step 1\nstep 2"
+    assert (first / "response.md").read_text() == ""
+    assert not (second / "reasoning.md").exists()
+
+
+def test_long_reasoning_is_cut_in_the_transcript(mock_server, tmp_path, monkeypatch):
+    monkeypatch.setattr(llm_bench, "MAX_CONTENT_CHARS", 10)
+    s = mock_server(replies=[reasoning_reply("r" * 25)])
+    (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1])
+    assert (row["finish_reason"], row["fail_stage"]) == ("stop", "no_code")  # not "oversized": only the text counts
+    saved = (tmp_path / f"runs/{MODEL_DIR}/py_t0/cfg/repeat_1/attempt_1/reasoning.md").read_text()
+    assert saved == "r" * 10 + llm_bench.REASONING_CUT_MARKER.format(limit=10)
+
+
+def test_reply_from_another_model_skips_rest_of_model(mock_server, tmp_path):
+    # The requested model is gone (a server answering with the loaded model instead): every further trial would
+    # score the wrong model, so the rest are skipped at once, and --resume runs all of them again.
+    s = mock_server(models=["a", "b"], replies=["", reasoning_reply("", model="b"), ""])
+    rows = run_endpoint(s, tmp_path, models=["a", "b"], tasks=TASKS[:4])
+    assert [(r["model"], r["finish_reason"], r["fail_stage"]) for r in rows[:4]] == [
+        ("a", "stop", "no_code"),
+        ("a", "wrong_model", "request"),
+        ("a", "skipped", "request"),
+        ("a", "skipped", "request"),
+    ]
+    assert [r["finish_reason"] for r in rows[4:]] == ["stop"] * 4  # the next model still runs
+    assert len(s.requests) == 6
+    assert [r["task"] for r in run_endpoint(s, tmp_path, models=["a"], tasks=TASKS[:4], resume=True)] == [
+        "py_t1",
+        "py_t2",
+        "py_t3",
+    ]
+
+
+def test_warm_up_reply_from_another_model_skips_the_model(mock_server, tmp_path):
+    s = mock_server(models=["a", "b"], probe_reply=reasoning_reply("", model="b"))
+    rows = run_endpoint(s, tmp_path, models=["a"], tasks=TASKS[:2])
+    assert [(r["finish_reason"], r["fail_stage"]) for r in rows] == [("wrong_model", "load")] * 2
+    assert s.requests == []

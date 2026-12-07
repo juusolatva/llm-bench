@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 from conftest import Reply, free_port
@@ -368,3 +369,10 @@ def test_list_models_gives_up_when_still_rate_limited(mock_server, monkeypatch, 
 def test_server_reachable_counts_a_rate_limited_server_as_up(mock_server, status, reachable):
     s = mock_server(models_reply=Reply(status=status, body=b"{}"))
     assert llm_bench.server_reachable(s.url, None) is reachable
+
+
+def test_plan_models_keeps_every_listed_model(mock_server):
+    # Trials need every model the endpoint lists, not just the selected ones, to recognize a reply from another one.
+    s = mock_server(models=["a", "b", "text-embedding-x"])
+    plan = llm_bench.plan_models(SimpleNamespace(model=["a"], api_key=None), {"m": s.url})
+    assert plan == {"m": (["a"], frozenset({"a", "b", "text-embedding-x"}))}
