@@ -78,6 +78,10 @@ CONTEXT_CALIBRATION_WORDS = 2000  # filler words used to measure the tokenizer's
 # and the lower bound also caps the size of the filler prompt built from them.
 CONTEXT_TOKENS_PER_WORD = (0.5, 10)
 CONTEXT_TOLERANCE = 0.95  # reported prompt tokens below this share of the expected count = truncated
+# The full-size prompt stays this share below the need, and leaves room for the probe's completion token, so a context
+# that just holds the need isn't refused when the calibration (a different, shorter random sample of filler words)
+# underestimates the tokens per word. Well inside CONTEXT_TOLERANCE, so truncation is still told apart.
+CONTEXT_CHECK_MARGIN = 0.02
 FEEDBACK_CHARS = 6000  # max characters of failing build/test output sent back to the model
 CMD_TIMEOUT_S = 60
 SANDBOX_MEMORY_BYTES = 2 * 1024**3
@@ -2192,7 +2196,8 @@ def check_full_context(client, base_tokens, per_word):
     """The second step of check_context: send a prompt of the needed size and compare the prompt tokens the server
     reports with the expected count."""
     label, need = client.label, context_needed(client.opts)
-    words = math.ceil((need - base_tokens) / per_word)
+    target = need * (1 - CONTEXT_CHECK_MARGIN) - 1  # prompt tokens; the probe's reply takes one more
+    words = max(1, math.floor((target - base_tokens) / per_word))
     expected = base_tokens + per_word * words
     log(f"{label}: checking that the context holds {need} tokens...", err=True)
     usage, error = probe(client, CONTEXT_CHECK_PREFIX + filler(words))[2:4]
