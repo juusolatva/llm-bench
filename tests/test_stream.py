@@ -5,7 +5,6 @@ their summary columns."""
 import json
 import socket
 import threading
-import time
 
 import pytest
 from conftest import TASKS, Reply, opts, row, run_endpoint, sse_body
@@ -128,11 +127,13 @@ def test_hidden_reasoning_has_no_first_token(mock_server):
     assert chat(s).first_token is not None
 
 
-def test_stream_ending_before_the_reply_is_a_bad_response(mock_server, capsys):
-    body = sse_body(delta("x")).removesuffix(b"data: [DONE]\n\n")  # no finish reason, no end event
+@pytest.mark.parametrize("end", [b"", b"data: [DONE]\n\n"])
+def test_stream_without_a_finish_reason_is_a_bad_response(mock_server, capsys, end):
+    # Cut short, also by an intermediary that still sends the end event: not a reply to score.
+    body = sse_body(delta("x"), {"object": "chat.completion.chunk"}).removesuffix(b"data: [DONE]\n\n") + end
     s = mock_server(replies=[Reply(body=body, headers=SSE)])
     assert chat(s)[3] == "bad_response"
-    assert "the stream ended before the reply was complete" in capsys.readouterr().err
+    assert "the stream ended without a finish reason" in capsys.readouterr().err
 
 
 def test_error_in_the_stream_is_a_bad_response(mock_server, capsys):
@@ -175,11 +176,11 @@ def test_stream_from_another_model_is_rejected(mock_server, capsys):
 
 def test_stream_stops_reading_once_the_text_is_too_long(mock_server, monkeypatch):
     monkeypatch.setattr(llm_bench, "MAX_CONTENT_CHARS", 10)
-    # The rest of the stream never comes: reading must stop at the cap, not wait for the timeout.
-    s = mock_server(replies=[Reply(body=sse_body(delta("x" * 6), delta("y" * 6)), length=10**6, headers=SSE)])
+    # The rest of the stream never comes: reading must stop at the cap, or the request would end in a timeout.
+    body = sse_body(delta("x" * 6), delta("y" * 6)).removesuffix(b"data: [DONE]\n\n")
+    s = mock_server(replies=[Reply(body=body, length=10**6, hold=30, headers=SSE)])
     result = chat(s, timeout=5)
     assert (result.text, result.error) == ("x" * 6 + "y" * 6, None)
-    assert result.seconds < 4
 
 
 def test_stream_keeps_reasoning_up_to_the_cap(mock_server, monkeypatch):
@@ -214,10 +215,8 @@ def test_oversized_event_is_a_bad_response(mock_server, monkeypatch, capsys, bod
 def test_stream_stops_at_the_timeout(mock_server):
     # The server sends a token, then stalls: the request's deadline still ends it.
     body = sse_body(delta("x")).removesuffix(b"data: [DONE]\n\n")
-    s = mock_server(replies=[Reply(body=body, length=10**6, hold=5, headers=SSE)])
-    t0 = time.monotonic()
-    assert chat(s, timeout=1)[3] == "timeout"
-    assert time.monotonic() - t0 < 4
+    s = mock_server(replies=[Reply(body=body, length=10**6, hold=30, headers=SSE)])
+    assert chat(s, timeout=1)[3] == "timeout"  # without the deadline it would wait for the held stream to end
 
 
 def test_dropped_stream_is_disconnected(mock_server, monkeypatch):
@@ -228,15 +227,20 @@ def test_dropped_stream_is_disconnected(mock_server, monkeypatch):
     assert chat(s)[3] == "disconnected"
 
 
-def test_interrupt_stops_reading_the_stream(mock_server):
-    # Ctrl-C sets the stop event: reading ends at the next line instead of waiting for the held stream to end.
-    stop = threading.Event()
-    stop.set()
-    s = mock_server(replies=[Reply(body=sse_body(delta("x")), length=10**6, hold=10, headers=SSE)])
-    t0 = time.monotonic()
+def test_interrupt_stops_reading_the_stream(mock_server, monkeypatch):
+    # Ctrl-C arrives while the first chunk is handled: reading ends at the next line, so the second is never added.
+    stop, added, real_add = threading.Event(), [], llm_bench.StreamedReply.add
+
+    def add(self, chunk, seconds):
+        added.append(chunk)
+        stop.set()
+        real_add(self, chunk, seconds)
+
+    monkeypatch.setattr(llm_bench.StreamedReply, "add", add)
+    s = mock_server(replies=[sse_reply(delta("a"), delta("b"), delta("c", finish="stop"))])
     with pytest.raises(llm_bench.Interrupted):
-        chat(s, stop=stop, timeout=30)
-    assert time.monotonic() - t0 < 5
+        chat(s, stop=stop)
+    assert added == [delta("a")]
 
 
 def test_stream_reads_a_chunked_reply():
@@ -363,11 +367,20 @@ def test_request_error_keeps_the_earlier_replies_prompt_seconds(mock_server, tmp
 # --- pp_tok_per_s ---
 
 
-def test_context_check_measures_the_prompt_speed(mock_server, tmp_path):
+def test_context_check_measures_the_prompt_speed(mock_server, tmp_path, monkeypatch):
+    # Each probe takes 4 s on a stand-in clock; the speed is the full-size probe's prompt tokens over that time.
+    replies, real_probe = [], llm_bench.probe
+
+    def probe(client, content):
+        replies.append(real_probe(client, content)._replace(seconds=4.0))
+        return replies[-1]
+
+    monkeypatch.setattr(llm_bench, "probe", probe)
     s = mock_server(replies=[""])
     (r,) = run_endpoint(s, tmp_path, tasks=TASKS[:1])
     assert r["context"] == "ok"
-    assert r["pp_tok_per_s"] > 0
+    assert len(replies) == 3  # the warm-up, the calibration and the full-size prompt
+    assert r["pp_tok_per_s"] == round(replies[-1].usage["prompt_tokens"] / 4.0, 1)
 
 
 def test_prompt_speed_unknown_without_a_passed_check(mock_server, tmp_path):

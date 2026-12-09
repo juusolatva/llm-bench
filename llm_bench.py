@@ -1950,21 +1950,26 @@ SSE_DONE = b"[DONE]"  # the data of the event that ends an OpenAI-style stream
 
 
 def sse_lines(r, stop):
-    """The lines of the server-sent event stream r without their line endings. Raises ValueError for a line over
-    MAX_RESPONSE_BYTES or a stream over MAX_STREAM_BYTES, http.client.IncompleteRead for a body that ends before its
-    Content-Length, Interrupted as soon as the stop event (Ctrl-C) is set."""
+    """The lines of the server-sent event stream r without their line endings. Raises check_sse_line's errors, and
+    http.client.IncompleteRead for a body that ends before its Content-Length."""
     total = 0
     while line := r.readline(MAX_RESPONSE_BYTES + 1):
-        if stop.is_set():
-            raise Interrupted
         total += len(line)
-        if total > MAX_STREAM_BYTES:
-            raise ValueError(f"streamed reply exceeds {MAX_STREAM_BYTES} bytes")
-        if len(line) > MAX_RESPONSE_BYTES:  # cut off by the limit: the rest of the line would be read as a new one
-            raise ValueError(f"streamed event exceeds {MAX_RESPONSE_BYTES} bytes")
+        check_sse_line(line, total, stop)
         yield line.removesuffix(b"\n").removesuffix(b"\r")
     if getattr(r, "length", None):  # http.client raises this for a short chunked body, but not for a short readline()
         raise http.client.IncompleteRead(b"", r.length)
+
+
+def check_sse_line(line, total, stop):
+    """Check a line just read from a stream, after total bytes of it. Raises Interrupted as soon as the stop event
+    (Ctrl-C) is set, ValueError for a line over MAX_RESPONSE_BYTES or a stream over MAX_STREAM_BYTES."""
+    if stop.is_set():
+        raise Interrupted
+    if total > MAX_STREAM_BYTES:
+        raise ValueError(f"streamed reply exceeds {MAX_STREAM_BYTES} bytes")
+    if len(line) > MAX_RESPONSE_BYTES:  # cut off by the limit: the rest of the line would be read as a new one
+        raise ValueError(f"streamed event exceeds {MAX_RESPONSE_BYTES} bytes")
 
 
 def sse_events(r, stop):
@@ -1973,18 +1978,28 @@ def sse_events(r, stop):
     for an event over MAX_RESPONSE_BYTES."""
     data, size = [], 0
     for line in sse_lines(r, stop):
-        if not line:  # a blank line ends the event
-            if data:
-                yield b"\n".join(data)
-            data, size = [], 0
-        elif line.startswith(b"data:"):
+        if line.startswith(b"data:"):
             value = line[5:].removeprefix(b" ")
-            size += len(value) + 1
-            if size > MAX_RESPONSE_BYTES:
-                raise ValueError(f"streamed event exceeds {MAX_RESPONSE_BYTES} bytes")
+            size = event_size(size, value)
             data.append(value)
-    if data:  # the stream ended without the event's blank line
-        yield b"\n".join(data)
+        elif not line:  # a blank line ends the event
+            yield from joined_event(data)
+            data, size = [], 0
+    yield from joined_event(data)  # the stream may end without the event's blank line
+
+
+def event_size(size, value):
+    """The size of an event of size bytes so far after adding the data line value. Raises ValueError over
+    MAX_RESPONSE_BYTES."""
+    size += len(value) + 1
+    if size > MAX_RESPONSE_BYTES:
+        raise ValueError(f"streamed event exceeds {MAX_RESPONSE_BYTES} bytes")
+    return size
+
+
+def joined_event(data):
+    """The event made of the data lines, as a list of its data (empty without data lines)."""
+    return [b"\n".join(data)] if data else []
 
 
 def chunk_delta(chunk):
@@ -2040,28 +2055,43 @@ class StreamedReply:
 def read_stream(client, r, t0):
     """chat()'s result for the streamed reply r to a request sent at time t0 (time.monotonic). Reading stops early
     once the text exceeds MAX_CONTENT_CHARS (the caller rejects the reply) or another model answers. Raises
-    ValueError for an error chunk, malformed JSON, an oversized event or stream, or a stream that ends before the
-    reply does (neither the end event nor a finish reason), and Interrupted when the run is interrupted."""
+    ValueError for an error chunk, malformed JSON, an oversized event or stream, or a stream without a finish reason:
+    unlike a whole JSON reply, a stream can be cut short (also by an intermediary that still sends the end event),
+    and a cut-off reply mustn't be scored as the model's. Raises Interrupted when the run is interrupted."""
     reply = StreamedReply()
-    for data in map(bytes.strip, sse_events(r, client.stop)):
-        if data == SSE_DONE:
-            break
-        if not data:  # an empty event (a keep-alive)
-            continue
-        chunk = decode_json("the stream", data)
-        try:
-            reply.add(chunk, time.monotonic() - t0)
-        except (KeyError, IndexError, TypeError, AttributeError) as e:
-            log(f"{client.label}: bad response: {type(e).__name__}: {e}: {json.dumps(chunk)[:300]}", err=True)
-            return request_failed("bad_response", time.monotonic() - t0)
-        if answered_by_other_model(client, chunk):  # a dict: add() checked it
-            return request_failed("wrong_model", time.monotonic() - t0)
+    for data in stream_data(r, client.stop):
+        error = add_chunk(client, reply, decode_json("the stream", data), time.monotonic() - t0)
+        if error:
+            return request_failed(error, time.monotonic() - t0)
         if reply.text_chars > MAX_CONTENT_CHARS:
-            break
-    else:
-        if reply.finish is None:
-            raise ValueError("the stream ended before the reply was complete")
+            return reply.result(time.monotonic() - t0)
+    if reply.finish is None:
+        raise ValueError("the stream ended without a finish reason")
     return reply.result(time.monotonic() - t0)
+
+
+def stream_data(r, stop):
+    """The data of the stream r's events up to its end event ([DONE]); empty events (keep-alives) are left out. Raises
+    sse_events' errors."""
+    for data in map(bytes.strip, sse_events(r, stop)):
+        if data == SSE_DONE:
+            return
+        if data:
+            yield data
+
+
+def add_chunk(client, reply, chunk, seconds):
+    """Add a decoded chunk that arrived seconds after the request started to reply (a StreamedReply). Returns the
+    error that ends the request ("bad_response" for a malformed chunk, "wrong_model"), or None. Raises ValueError for
+    an error chunk."""
+    try:
+        reply.add(chunk, seconds)
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        log(f"{client.label}: bad response: {type(e).__name__}: {e}: {json.dumps(chunk)[:300]}", err=True)
+        return "bad_response"
+    if answered_by_other_model(client, chunk):  # a dict: add() checked it
+        return "wrong_model"
+    return None
 
 
 def post_chat(client, payload, t0):
@@ -2638,6 +2668,7 @@ def skipped_result(finish_reason, fail_stage):
 
 
 INT_FIELDS = ("repeat", "passed", "passed_on", "attempts")
+INT_DEFAULTS = {"repeat": 1}  # values of empty or missing INT_FIELDS cells other than 0: rows of one round
 # Token count columns and their value when empty: a missing reasoning count is unknown (None), not zero.
 TOKEN_FIELDS = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": None}
 FLOAT_FIELDS = ("seconds", "load_seconds")
@@ -2689,17 +2720,26 @@ def results_row(raw, where):
 def convert_cells(row):
     """Convert a results row's numeric cells in place, filling in the defaults of columns it doesn't have."""
     for k in INT_FIELDS:
-        row[k] = int(row.get(k) or (1 if k == "repeat" else 0))
+        row[k] = int(row.get(k) or INT_DEFAULTS.get(k, 0))
     for k in FLOAT_FIELDS:
         row[k] = float(row.get(k) or 0)
-    for k in FIELDS:
-        if row.get(k) is None:
-            row[k] = ""
+    fill_missing_cells(row)
     for k, empty in TOKEN_FIELDS.items():
         row[k] = token_count(row[k], empty)
     # usage_seconds is empty in rows from before the column existed; summarize falls back to an estimate for them.
-    for k in OPTIONAL_FLOAT_FIELDS:
-        row[k] = float(row[k]) if row[k] else None
+    row |= {k: optional_float(row[k]) for k in OPTIONAL_FLOAT_FIELDS}
+
+
+def fill_missing_cells(row):
+    """Give a results row an empty cell for each column of FIELDS it doesn't have."""
+    for k in FIELDS:
+        if row.get(k) is None:
+            row[k] = ""
+
+
+def optional_float(cell):
+    """A number cell that may be empty, as a float or None."""
+    return float(cell) if cell else None
 
 
 def check_row_values(row, where):
@@ -3158,11 +3198,16 @@ def summary_layout(groups):
         "repeated": any(n > 1 for g in groups for n in g["trials"]),
         "show_endpoint": len({g["endpoint"] for g in groups}) > 1,
         "show_settings": len({g["settings"] for g in groups}) > 1,
-        "reasoning": any(g["rt"] is not None for g in groups),
-        "streamed": any(g["prompt_s"] is not None or g["gtps"] is not None for g in groups),
-        "pp": any(g["pp"] is not None for g in groups),
+        "reasoning": any_known(groups, "rt"),
+        "streamed": any_known(groups, "prompt_s", "gtps"),
+        "pp": any_known(groups, "pp"),
         "langs": sorted({lang for g in groups for lang in g["langs"]}, key=lang_order),
     }
+
+
+def any_known(groups, *keys):
+    """Whether any group has a value (not None) for any of the keys."""
+    return any(g[k] is not None for g in groups for k in keys)
 
 
 MAX_LABEL_CHARS = 60  # longest endpoint or model name shown in summary tables and notes; longer ones end in "…"

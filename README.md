@@ -177,7 +177,7 @@ export LLM_BENCH_API_KEY=...   # the provider's API key
 |---|---|
 | `timeout` | No reply within `--timeout`. |
 | `http_<code>` | The server returned an HTTP error, e.g. the model failed to load or crashed, or the prompt didn't fit its context, or a redirect (`http_3xx`), which isn't followed. |
-| `bad_response` | The reply wasn't a valid chat completion (invalid or truncated JSON, no `choices`, a `finish_reason` that isn't a printable string of at most 100 characters, a body over 8 MiB, …). |
+| `bad_response` | The reply wasn't a valid chat completion (invalid or truncated JSON, no `choices`, a `finish_reason` that isn't a printable string of at most 100 characters, a body over 8 MiB, …), or a streamed reply was malformed: an error event, an event over 8 MiB, a stream over 64 MiB, or a stream without a finish reason (cut short). |
 | `disconnected` | The connection dropped while the server itself stayed reachable (typically a crashed model process). |
 | `oversized` | The reply text exceeded 1,048,576 characters. Nothing is written to disk for it. |
 | `wrong_model` | The reply's `model` names another model the endpoint lists (other than a dated snapshot of the requested one, such as `gpt-4o-2024-08-06` for `gpt-4o`): some servers, LM Studio among them, answer a request for a model they no longer have, e.g. one deleted during the run, with whichever model is loaded. The model's remaining trials are skipped, and `--resume` runs them all again. Other names in `model`, such as a hosted API's own name for the model, aren't checked. An alias that the server resolves to another model it lists, such as a router like `openrouter/auto`, gets `wrong_model` too. |

@@ -171,7 +171,8 @@ class MockHandler(BaseHTTPRequestHandler):
         chunks = [{"role": "assistant", "content": ""}, {"content": text[:mid]}, {"content": text[mid:]}]
         events = [{"model": "test/model", "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in chunks]
         events.append({"model": "test/model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
-        if (req.get("stream_options") or {}).get("include_usage") and self.server.mock.stream_usage:
+        options = req.get("stream_options") or {}
+        if options.get("include_usage") and self.server.mock.stream_usage:
             events.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
