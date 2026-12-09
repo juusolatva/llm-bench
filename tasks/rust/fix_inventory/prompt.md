@@ -1,4 +1,4 @@
-This Rust library code doesn't compile, and `get()` panics for unknown items instead of returning 0. Fix it without changing the public API and reply with the complete fixed file.
+This Rust library code doesn't compile, and `get()` panics for unknown items instead of returning 0. Fix it without changing the public API and reply with the complete fixed lib.rs.
 
 ```rust
 pub struct Inventory {

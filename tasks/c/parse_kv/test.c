@@ -1,3 +1,7 @@
+#include <dlfcn.h>
+/* Weak, so the harness still links where dlopen needs -ldl (glibc < 2.34); it then skips the libubsan step. */
+#pragma weak dlopen
+#pragma weak dlsym
 #include <sanitizer/common_interface_defs.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,8 +77,16 @@ static void harness_t(const char *line, size_t ks, size_t vs, int want, const ch
     }
     free(l); free(k); free(v);
 }
+/* Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports), so it is set
+   there too. */
+static void harness_set_death_callback(void (*cb)(void)) {
+    __sanitizer_set_death_callback(cb);
+    void *ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : NULL;
+    void (*set)(void (*)(void)) = ub ? (void (*)(void (*)(void)))dlsym(ub, "__sanitizer_set_death_callback") : NULL;
+    if (set) set(cb);
+}
 int main(void) {
-    __sanitizer_set_death_callback(harness_on_death);
+    harness_set_death_callback(harness_on_death);
     harness_t("name = Bob\n", 32, 32, 1, "name", "Bob");
     harness_t("  path=/usr/local/bin  ", 32, 32, 1, "path", "/usr/local/bin");
     harness_t("greeting = hello world \r\n", 32, 32, 1, "greeting", "hello world");

@@ -1,4 +1,4 @@
-This script breaks on file and directory names that contain spaces, and prints an error when no file matches. Fix it: when nothing matches it should do nothing and exit 0; otherwise it should keep working as before. Reply with the complete fixed script.
+This script breaks on file and directory names that contain spaces, and prints an error when no file matches. Fix it: when nothing matches it should do nothing and exit 0; otherwise it should keep working as before. Reply with the complete fixed solution.sh.
 
 ```bash
 #!/bin/bash

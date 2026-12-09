@@ -2,6 +2,8 @@ set -u
 export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# shown FILE: the first 2000 bytes of FILE shell-quoted, so control characters (CR, ESC) are visible.
+shown() { printf '%q' "$(head -c 2000 "$1")"; }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 # Interpreters other than Bash and awk are replaced by stubs that come first on PATH: running one fails the
@@ -43,7 +45,7 @@ run() {
     bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
     local rc=$?
     ran_interpreter "$case"
-    [ "$rc" -eq 0 ] || fail "$case -- exit status $rc, want 0 (stderr: $(head -c 2000 "$T/err"))"
+    [ "$rc" -eq 0 ] || fail "$case -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
     if [ "$#" -gt 0 ]; then printf '%s\n' "$@"; fi > "$T/want"
     cmp -s "$T/want" "$T/out" || { diff "$T/want" "$T/out" >&2; fail "$case -- wrong output (diff above: < want, > got)"; }
 }

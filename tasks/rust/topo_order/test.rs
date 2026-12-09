@@ -3,7 +3,7 @@ mod harness_tests {
     use solution::topo_order;
 
     fn harness_check(n: usize, edges: &[(usize, usize)], want: &[usize]) {
-        let got: Result<Vec<usize>, String> = topo_order(n, edges);
+        let got = harness_call(n, edges.to_vec(), &format!("{:?}", edges));
         assert!(got.as_deref() == Ok(want), "topo_order({}, {:?}) = {:?}, want Ok({:?})", n, edges, got, want);
     }
 
@@ -36,24 +36,36 @@ mod harness_tests {
             (0, vec![(0, 0)]),
             (5, vec![(0, 1), (2, 3), (3, 4), (4, 2)]),
         ] {
-            let got: Result<Vec<usize>, String> = topo_order(n, &edges);
+            let got = harness_call(n, edges.clone(), &format!("{:?}", edges));
             assert!(got.is_err(), "topo_order({}, {:?}) = {:?}, want an Err", n, edges, got);
         }
     }
 
-    /// Runs topo_order(n, edges) in a thread and waits at most 5 s for it, so a slow solution fails with a message
-    /// that names the bound instead of running into the sandbox's time limit. what describes the edges.
-    fn harness_timed(n: usize, edges: Vec<(usize, usize)>, what: &str) -> Vec<usize> {
+    /// Runs topo_order(n, edges) in a thread and waits at most 5 s for it, so a solution that hangs or is slow fails
+    /// with a message that names the call instead of running into the sandbox's time limit. what describes the edges.
+    fn harness_call(n: usize, edges: Vec<(usize, usize)>, what: &str) -> Result<Vec<usize>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(topo_order(n, &edges));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok(order)) => order,
-            Ok(Err(e)) => panic!("topo_order({}, {}) = Err({:?}), want Ok (the graph is acyclic)", n, what, e),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                "too slow: topo_order({}, {}) didn't return within 5 s; it must run in O((n + m) log n)", n, what),
+            Ok(got) => got,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The hung call can't be stopped: report it and end the test process, so it can't slow down or
+                // crash the other tests (stderr directly, because libtest prints a panic message only at the end).
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "harness: topo_order({}, {}) didn't return within 5 s (it must \
+                    terminate on every input, including cycles, and run in O((n + m) log n))", n, what);
+                std::process::exit(101)
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("topo_order({}, {}) panicked", n, what),
+        }
+    }
+
+    fn harness_timed(n: usize, edges: Vec<(usize, usize)>, what: &str) -> Vec<usize> {
+        match harness_call(n, edges, what) {
+            Ok(order) => order,
+            Err(e) => panic!("topo_order({}, {}) = Err({:?}), want Ok (the graph is acyclic)", n, what, e),
         }
     }
 
