@@ -125,4 +125,4 @@ def test_run_all_stops_on_ctrl_c(monkeypatch, tmp_path, capsys):
     assert stopped == [True]
     captured = capsys.readouterr()
     assert "interrupted" in captured.err
-    assert re.search(r"^e +m +1/1", captured.out, re.M)  # the summary of the trials finished so far
+    assert re.search(r"^m +1/1", captured.out, re.M)  # the summary of the trials finished so far
