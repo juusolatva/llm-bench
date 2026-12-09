@@ -27,6 +27,9 @@ static void harness_set_death_callback(void (*cb)()) {
     if (set) set(cb);
 }
 
+// Installed before main runs.
+static const bool harness_callback_set = (harness_set_death_callback(harness_on_death), true);
+
 // b[i] as an int for failure messages; -1 if i >= b.size() (the solution's size() may be wrong).
 static int harness_at(const Buffer& b, std::size_t i) { return i < b.size() ? b[i] : -1; }
 
@@ -56,15 +59,12 @@ static std::string harness_desc(const Buffer& b) {
 }
 
 int main() {
-    harness_set_death_callback(harness_on_death);
-    harness_doing = "Buffer a(4)";
-    Buffer a(4);
+    harness_doing = "Buffer a(4)"; Buffer a(4);
     HARNESS_CHECK(harness_holds(a, std::string(4, '\0')), "Buffer a(4): %s; want size() 4 and zero-filled",
                   harness_desc(a).c_str());
     for (int i = 0; i < 4; i++) a[i] = "wxyz"[i];
     {
-        harness_doing = "Buffer b = a (a has the 4 bytes \"wxyz\")";
-        Buffer b = a;
+        harness_doing = "Buffer b = a (a has the 4 bytes \"wxyz\")"; Buffer b = a;
         HARNESS_CHECK(harness_holds(b, "wxyz"), "Buffer b = a (a has the 4 bytes \"wxyz\"): b has %s; want \"wxyz\"",
                       harness_desc(b).c_str());
         b[0] = 'y';
@@ -76,8 +76,7 @@ int main() {
     HARNESS_CHECK(harness_holds(a, "wxyz"), "after a copy of a (\"wxyz\") was destroyed: a has %s, want \"wxyz\"",
                   harness_desc(a).c_str());
     {
-        harness_doing = "Buffer c(2); c = a (a has the 4 bytes \"wxyz\")";
-        Buffer c(2);
+        harness_doing = "Buffer c(2); c = a (a has the 4 bytes \"wxyz\")"; Buffer c(2);
         c = a;
         HARNESS_CHECK(harness_holds(c, "wxyz"), "Buffer c(2); c = a (a has the 4 bytes \"wxyz\"): c has %s; want \"wxyz\"",
                       harness_desc(c).c_str());
@@ -87,20 +86,17 @@ int main() {
                       "independent copy", harness_desc(a).c_str());
     }
     Buffer& ref = a;
-    harness_doing = "self-assignment a = a (a has \"wxyz\")";
-    a = ref;
+    harness_doing = "self-assignment a = a (a has \"wxyz\")"; a = ref;
     HARNESS_CHECK(harness_holds(a, "wxyz"), "self-assignment a = a (a has \"wxyz\"): a has %s; want \"wxyz\"",
                   harness_desc(a).c_str());
 
     char* p = a.data();
-    harness_doing = "Buffer m(std::move(a)) (a has size 4)";
-    Buffer m(std::move(a));
+    harness_doing = "Buffer m(std::move(a)) (a has size 4)"; Buffer m(std::move(a));
     HARNESS_CHECK(m.data() == p && m.size() == 4,
                   "Buffer m(std::move(a)) (a has size 4): m.size() = %zu, m.data() %s a's old data(); want 4 and the "
                   "same pointer (move must transfer the memory, not copy it)", m.size(), m.data() == p ? "==" : "!=");
     HARNESS_CHECK(a.size() == 0, "Buffer m(std::move(a)): moved-from a.size() = %zu, want 0", a.size());
-    harness_doing = "Buffer n(1); n = std::move(m) (m has \"wxyz\")";
-    Buffer n(1);
+    harness_doing = "Buffer n(1); n = std::move(m) (m has \"wxyz\")"; Buffer n(1);
     n = std::move(m);
     HARNESS_CHECK(n.data() == p && harness_holds(n, "wxyz"),
                   "Buffer n(1); n = std::move(m) (m has \"wxyz\"): n has %s, n.data() %s m's old data(); want \"wxyz\" "
@@ -108,28 +104,23 @@ int main() {
                   harness_desc(n).c_str(), n.data() == p ? "==" : "!=");
     HARNESS_CHECK(m.size() == 0, "n = std::move(m): moved-from m.size() = %zu, want 0", m.size());
     {
-        harness_doing = "Buffer e = m (m was moved from, m.size() == 0)";
-        Buffer e = m;                                  // copies of an empty, moved-from Buffer
+        harness_doing = "Buffer e = m (m was moved from, m.size() == 0)"; Buffer e = m;  // copies of an empty, moved-from Buffer
         HARNESS_CHECK(e.size() == 0, "Buffer e = m (m was moved from): e.size() = %zu, want 0", e.size());
-        harness_doing = "Buffer f(3); f = m (m was moved from, m.size() == 0)";
-        Buffer f(3);
+        harness_doing = "Buffer f(3); f = m (m was moved from, m.size() == 0)"; Buffer f(3);
         f = m;
         HARNESS_CHECK(f.size() == 0, "Buffer f(3); f = m (m was moved from): f.size() = %zu, want 0", f.size());
-        harness_doing = "Buffer z(0); Buffer z2 = z; z2 = z";
-        Buffer z(0);                                   // and of a Buffer of size 0
+        harness_doing = "Buffer z(0); Buffer z2 = z; z2 = z"; Buffer z(0);  // and of a Buffer of size 0
         Buffer z2 = z;
         z2 = z;
         HARNESS_CHECK(z2.size() == 0, "Buffer z(0); Buffer z2 = z; z2 = z: z2.size() = %zu, want 0", z2.size());
-        harness_doing = "m = n (m was moved from, n has \"wxyz\")";
-        m = n;
+        harness_doing = "m = n (m was moved from, n has \"wxyz\")"; m = n;
         HARNESS_CHECK(harness_holds(m, "wxyz") && m.data() != n.data(),
                       "m = n (m was moved from, n has \"wxyz\"): m has %s; want \"wxyz\" in its own memory",
                       harness_desc(m).c_str());
     }
 
     // Buffers of 16 bytes with distinct first and last bytes, so a copy of only part of the bytes is caught.
-    harness_doing = "std::vector<Buffer> v; for i in 0..99: Buffer t(16); v.push_back(t); v.push_back(std::move(t))";
-    std::vector<Buffer> v;
+    harness_doing = "std::vector<Buffer> v; for i in 0..99: Buffer t(16); v.push_back(t); v.push_back(std::move(t))"; std::vector<Buffer> v;
     for (int i = 0; i < 100; i++) {
         Buffer t(16);
         t[0] = char(i);
@@ -144,8 +135,7 @@ int main() {
                       "v.push_back(std::move(t)): v[%d][0] = %d, v[%d][15] = %d, v[%d][0] = %d, v[%d][15] = %d; want "
                       "%d, %d, %d and %d", 2 * i, harness_at(v[2 * i], 0), 2 * i, harness_at(v[2 * i], 15), 2 * i + 1,
                       harness_at(v[2 * i + 1], 0), 2 * i + 1, harness_at(v[2 * i + 1], 15), i, i + 1, i, i + 1);
-    harness_doing = "std::vector<Buffer> w = v (copy of that vector)";
-    std::vector<Buffer> w = v;
+    harness_doing = "std::vector<Buffer> w = v (copy of that vector)"; std::vector<Buffer> w = v;
     HARNESS_CHECK(w.size() == 200 && harness_at(w[10], 0) == 5 && harness_at(w[10], 15) == 6,
                   "copy w = v of that vector: w.size() = %zu, w[10][0] = %d, w[10][15] = %d; want 200, 5 and 6",
                   w.size(), w.size() > 10 ? harness_at(w[10], 0) : -1, w.size() > 10 ? harness_at(w[10], 15) : -1);
