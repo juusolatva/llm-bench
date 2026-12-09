@@ -90,6 +90,14 @@ def test_print_summary_table_shows_no_seconds_per_pass_without_passes(capsys):
     llm_bench.print_summary([row("py_a", 0, completion_tokens=100, seconds=4.0)])
     head, line = capsys.readouterr().out.strip().splitlines()[:2]
     assert line.split()[head.split().index("s/pass")] == "-"
+    assert line.split()[head.split().index("pass_sec")] == "-"
+
+
+def test_print_summary_table_shows_seconds_per_passing_trial(capsys):
+    llm_bench.print_summary([row("py_a", 1, seconds=4.0), row("py_b", 0, finish_reason="timeout", seconds=60.0)])
+    head, line = capsys.readouterr().out.strip().splitlines()[:2]
+    cells = dict(zip(head.split(), line.split(), strict=True))
+    assert (cells["s/pass"], cells["pass_sec"]) == ("64.0", "4.0")  # the timed-out trial counts only in s/pass
 
 
 def test_print_summary_table_shows_throughput(capsys):
@@ -97,7 +105,7 @@ def test_print_summary_table_shows_throughput(capsys):
     head, line = capsys.readouterr().out.strip().splitlines()[:2]
     assert "tok/s" in head.split()
     assert "reason_tok" not in head  # no row reports reasoning tokens
-    assert line.split()[-4:] == ["4.0", "4.0", "25.0", "2.0"]  # sec, s/pass, tok/s, load
+    assert line.split()[-5:] == ["4.0", "4.0", "4.0", "25.0", "2.0"]  # sec, s/pass, pass_sec, tok/s, load
 
 
 def test_print_summary_table_shows_reasoning_tokens_when_reported(capsys):
@@ -193,6 +201,7 @@ def test_print_summary_csv(capsys):
         "reasoning_tokens": "26.0",
         "seconds": "6.0",
         "seconds_per_pass": "4.0",
+        "pass_seconds": "2.67",  # passed trials' time per round (4/2 + 2) over passes per round (1.5)
         "tok_per_s": "30.0",
         "load_seconds": "2.0",
     }
@@ -203,7 +212,7 @@ def test_print_summary_csv_single_round_has_no_spread(capsys):
     llm_bench.print_summary([row("py_a", 0, completion_tokens=0, finish_reason="timeout")], fmt="csv")
     (rec,) = csv.DictReader(capsys.readouterr().out.splitlines())
     assert (rec["pass1_sd"], rec["passed_sd"], rec["reasoning_tokens"], rec["tok_per_s"]) == ("", "", "", "")
-    assert rec["seconds_per_pass"] == ""  # no passes
+    assert rec["seconds_per_pass"] == rec["pass_seconds"] == ""  # no passes
 
 
 def test_print_summary_no_spread_where_a_task_has_one_trial(capsys):
