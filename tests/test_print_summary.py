@@ -162,8 +162,8 @@ def test_print_summary_markdown_renders_names_as_written(capsys):
     )
     out = capsys.readouterr().out
     escaped = "\\!\\[x\\]\\(https://e.invalid/p.png\\)\\<img src=x\\>\\[link\\]\\(u\\)"
-    assert f"| {escaped} |" in out
-    assert f"{escaped} (missing py_b)" in out  # the notes too
+    assert any(line.startswith(f"| {escaped} |") for line in out.splitlines())
+    assert f"comparable: {escaped} (missing py_b)" in out  # the notes too
     assert "](" not in out.replace("\\](", "")
 
 
