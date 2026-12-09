@@ -13,11 +13,17 @@ int iv_push(intvec *v, int x);
 int iv_remove_at(intvec *v, size_t i);
 void iv_free(intvec *v);
 
-#define HARNESS_CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
+#define HARNESS_CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); harness_doing = NULL; exit(1); } } while (0)
 
-/* The operation in progress, named when a sanitizer stops the program (its report names only lines of the harness). */
+/* The operation in progress (NULL after the last one or a failed check), named when a sanitizer stops the program (its
+   report names only lines of the harness). */
 static const char *harness_doing = "";
 static void harness_on_death(void) {
+    if (!harness_doing) {
+        fputs("the sanitizer stopped the program when no operation was in progress: at exit, LeakSanitizer reports "
+              "memory that was allocated but never freed (its stack above shows where)\n", stderr);
+        return;
+    }
     fprintf(stderr, "the sanitizer stopped the program during, or while the harness checked the result of: %s\n", harness_doing);
 }
 
@@ -107,7 +113,7 @@ int main(void) {
                           "want %d", round ? " and iv_remove_at(f, len - 1)" : "", j, f.data[j], (int)j + 1);
     }
     harness_doing = "iv_free(f)";
-    iv_free(&f);
+    iv_free(&f); harness_doing = NULL;
     puts("harness: all checks passed");
     return 0;
 }
