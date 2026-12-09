@@ -2907,10 +2907,11 @@ def lang_order(lang):
 
 
 def summary_layout(groups):
-    """What the summary tables show: whether there are several rounds, a settings column and reasoning tokens,
-    and the languages that were run."""
+    """What the summary tables show: whether there are several rounds, an endpoint column (with one endpoint, it's
+    printed above the table instead), a settings column and reasoning tokens, and the languages that were run."""
     return {
         "repeated": any(n > 1 for g in groups for n in g["trials"]),
+        "show_endpoint": len({g["endpoint"] for g in groups}) > 1,
         "show_settings": len({g["settings"] for g in groups}) > 1,
         "reasoning": any(g["rt"] is not None for g in groups),
         "langs": sorted({lang for g in groups for lang in g["langs"]}, key=lang_order),
@@ -2942,8 +2943,10 @@ def spreadsheet_safe(text):
 
 
 def group_label(g, layout):
-    """A model in notes and column headers: endpoint/model, plus [settings] when the table has a settings column."""
-    label = f"{display_label(g['endpoint'])}/{display_label(g['model'])}"
+    """A model in notes and column headers: endpoint/model (just the model when the table has no endpoint column),
+    plus [settings] when the table has a settings column."""
+    label = display_label(g["model"])
+    label = f"{display_label(g['endpoint'])}/{label}" if layout["show_endpoint"] else label
     return label + (f" [{display_label(g['settings'])}]" if layout["show_settings"] else "")
 
 
@@ -2974,7 +2977,8 @@ def lang_cell(lang_counts, repeated):
 def summary_row(g, layout):
     """One model's row of the summary table as display strings."""
     repeated = layout["repeated"]
-    cells = [display_label(g["endpoint"]), display_label(g["model"])]
+    cells = [display_label(g["endpoint"])] if layout["show_endpoint"] else []
+    cells.append(display_label(g["model"]))
     cells += [display_label(g["settings"])] if layout["show_settings"] else []
     if repeated:
         lo, hi = min(g["trials"]), max(g["trials"])
@@ -2992,7 +2996,8 @@ def summary_row(g, layout):
 
 def summary_cells(groups, layout):
     """The summary as display strings: (header, rows, number of leading text columns)."""
-    text = ["endpoint", "model"] + (["settings"] if layout["show_settings"] else [])
+    text = (["endpoint"] if layout["show_endpoint"] else []) + ["model"]
+    text += ["settings"] if layout["show_settings"] else []
     header = (
         text
         + (["rounds"] if layout["repeated"] else [])
@@ -3160,15 +3165,17 @@ def markdown_table(header, body, text_columns):
 
 def print_summary(rows, fmt="table", per_task=False):
     """Print the per-endpoint and per-model pass table for result rows (means and spread over rounds) as a terminal
-    table ("table"), Markdown or CSV. per_task adds a task x model table; in CSV it's printed instead of the
-    summary (one CSV per output), and notes go to stderr so stdout stays a valid CSV file."""
+    table ("table"), Markdown or CSV. With one endpoint, the tables leave it out and it's printed above them (CSV
+    keeps the column). per_task adds a task x model table; in CSV it's printed instead of the summary (one CSV per
+    output), and notes go to stderr so stdout stays a valid CSV file."""
     if not rows:
         print("\nno results", file=sys.stderr if fmt == "csv" else sys.stdout)
         return
     groups, dropped = summarize(rows)
     groups.sort(key=lambda g: (-g["pass"], -g["p1"], g["ct"]))
     layout = summary_layout(groups)
-    notes = summary_notes(groups, dropped, layout, markdown_escape if fmt == "markdown" else str)
+    escape = markdown_escape if fmt == "markdown" else str
+    notes = summary_notes(groups, dropped, layout, escape)
     if fmt == "csv":
         records = per_task_records(groups) if per_task else summary_records(groups, layout)
         w = csv.DictWriter(sys.stdout, fieldnames=list(records[0]), lineterminator="\n")
@@ -3178,6 +3185,8 @@ def print_summary(rows, fmt="table", per_task=False):
             print(note, file=sys.stderr)
         return
     render = markdown_table if fmt == "markdown" else text_table
+    if not layout["show_endpoint"]:
+        print(f"\nendpoint: {escape(display_label(groups[0]['endpoint']))}")
     print("\n" + render(*summary_cells(groups, layout)))
     for note in notes:
         print(f"\n{note}")

@@ -166,7 +166,7 @@ def test_cli_summary_formats(monkeypatch, capsys, tmp_path):
     path = tmp_path / "r.csv"
     path.write_text("endpoint,model,task,lang,passed,passed_on\ne,m,py_a,python,1,1\ne,m,py_b,python,0,0\n")
     run_main(monkeypatch, "--summary", str(path), "--format", "markdown")
-    assert "| e | m | 1/2 |" in capsys.readouterr().out
+    assert "| m | 1/2 |" in capsys.readouterr().out
     run_main(monkeypatch, "--summary", str(path), "--format", "csv", "--per-task")
     assert capsys.readouterr().out.splitlines()[1:] == ["e,m,,py_a,python,1,1,1", "e,m,,py_b,python,1,0,0"]
 
