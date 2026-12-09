@@ -89,7 +89,10 @@ SANDBOX_TASKS = 128
 SANDBOX_TMP_BYTES = 512 * 1024**2
 SANDBOX_FILE_BYTES = 64 * 1024**2
 MAX_OUTPUT_BYTES = 1024**2
-MAX_RESPONSE_BYTES = 8 * 1024**2  # API reply body cap, enforced before JSON parsing
+MAX_RESPONSE_BYTES = 8 * 1024**2  # API reply body cap, enforced before JSON parsing; also per streamed event
+# Cap on a streamed reply's bytes in total. Each token comes in an event of a few hundred bytes, so a stream is many
+# times longer than the same reply in one body; only the text is kept, so this bounds the work, not memory.
+MAX_STREAM_BYTES = 64 * 1024**2
 # Longest model ID and finish reason accepted from a server: far longer than real ones, far below the CSV reader's
 # 128 KiB field limit (csv.field_size_limit), so a results file stays readable.
 MAX_MODEL_ID_CHARS = 1000
@@ -433,7 +436,9 @@ FIELDS = [
     "reasoning_tokens",
     "seconds",
     "usage_seconds",
+    "prompt_seconds",
     "load_seconds",
+    "pp_tok_per_s",
     "finish_reason",
     "fail_stage",
     "context",
@@ -441,7 +446,7 @@ FIELDS = [
     "settings",
     "config",
 ]
-RESERVED_PARAMS = {"model", "messages", "max_tokens", "stream", "n"}
+RESERVED_PARAMS = {"model", "messages", "max_tokens", "stream", "stream_options", "n"}
 THINK_CLOSE = "</think>"
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 # Other reasoning tags some chat templates put into the content ([THINK]...[/THINK]), read as <think> tags. Each has
@@ -715,8 +720,17 @@ def read_capped(r, limit):
 
 def http_json(url, payload=None, timeout=60, api_key=None):
     """GET url (or POST payload as JSON) and return the decoded JSON reply. Raises ValueError if the reply
-    exceeds MAX_RESPONSE_BYTES or isn't JSON, TimeoutError if the reply isn't complete within timeout seconds of
-    connecting (DeadlineConnection), and urllib/http.client errors on HTTP or connection failures
+    exceeds MAX_RESPONSE_BYTES or isn't JSON, and http_open's errors."""
+    with http_open(url, payload, timeout, api_key) as r:
+        # Read one byte past the cap so oversized bodies are caught regardless of Content-Length.
+        body = read_capped(r, MAX_RESPONSE_BYTES + 1)
+    return decode_json(url, body)
+
+
+def http_open(url, payload=None, timeout=60, api_key=None):
+    """GET url (or POST payload as JSON) and return the open response once its headers have arrived. Raises
+    TimeoutError if the reply isn't complete within timeout seconds of connecting (DeadlineConnection, also while
+    the caller reads the body), and urllib/http.client errors on HTTP or connection failures
     (urllib.error.HTTPError for a redirect, which is never followed). Requests to local hosts (is_local_host) skip
     proxies set in the environment."""
     data = json.dumps(payload).encode() if payload is not None else None
@@ -726,14 +740,11 @@ def http_json(url, payload=None, timeout=60, api_key=None):
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
         opener = LOCAL_HTTP_OPENER if is_local_host(urllib.parse.urlsplit(url).hostname) else HTTP_OPENER
-        with opener.open(req, timeout=timeout) as r:
-            # Read one byte past the cap so oversized bodies are caught regardless of Content-Length.
-            body = read_capped(r, MAX_RESPONSE_BYTES + 1)
+        return opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         if not 300 <= e.code < 400:
             raise
         raise redirect_error(url, e) from None
-    return decode_json(url, body)
 
 
 def redirect_error(url, e):
@@ -1847,9 +1858,23 @@ REASONING_FIELDS = ("reasoning_content", "reasoning")
 SAME_MODEL_SUFFIX = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|-\d{8})?", re.ASCII)
 
 
+class ChatResult(NamedTuple):
+    """chat()'s result: the reply's text, finish reason and usage, the error (None for a usable reply), the request
+    time in seconds, the reasoning returned beside the text ("" if none) and the time to the first token in seconds
+    (None unless the reply was streamed and had a first token)."""
+
+    text: str
+    finish: str | None
+    usage: dict
+    error: str | None
+    seconds: float
+    reasoning: str
+    first_token: float | None = None
+
+
 def request_failed(error, seconds):
     """chat()'s result for a request that failed with error (its finish reason) after seconds."""
-    return "", None, {}, error, seconds, ""
+    return ChatResult("", None, {}, error, seconds, "")
 
 
 def reply_reasoning(message):
@@ -1869,10 +1894,16 @@ def reply_fields(resp):
     message = choice["message"]
     text = checked_type(message.get("content") or "", str, "content")
     usage = checked_type(resp.get("usage") or {}, dict, "usage")
+    return text, checked_finish(choice), valid_counts(usage), reply_reasoning(message)
+
+
+def checked_finish(choice):
+    """A reply choice's finish reason (None if it has none). Raises TypeError unless it's a printable string of at most
+    MAX_FINISH_REASON_CHARS characters."""
     finish = choice.get("finish_reason")
     if finish is not None and not valid_label(finish, MAX_FINISH_REASON_CHARS):
         raise TypeError(f"finish_reason isn't a printable string of at most {MAX_FINISH_REASON_CHARS} characters")
-    return text, finish, valid_counts(usage), reply_reasoning(message)
+    return finish
 
 
 def other_model(client, resp):
@@ -1901,22 +1932,191 @@ def parse_reply(client, resp, seconds):
     except (KeyError, IndexError, TypeError, AttributeError) as e:
         log(f"{client.label}: bad response: {type(e).__name__}: {e}: {json.dumps(resp)[:300]}", err=True)
         return request_failed("bad_response", seconds)
+    if answered_by_other_model(client, resp):
+        return request_failed("wrong_model", seconds)
+    return ChatResult(utf8_safe(text), finish, usage, None, seconds, utf8_safe(reasoning))
+
+
+def answered_by_other_model(client, resp):
+    """Whether a decoded reply (or streamed chunk) names another model the endpoint lists (other_model), with a
+    message if so."""
     other = other_model(client, resp)
     if other:
         log(f"{client.label}: the server answered with another model, {other}", err=True)
-        return request_failed("wrong_model", seconds)
-    return utf8_safe(text), finish, usage, None, seconds, utf8_safe(reasoning)
+    return bool(other)
+
+
+SSE_DONE = b"[DONE]"  # the data of the event that ends an OpenAI-style stream
+
+
+def sse_lines(r, stop):
+    """The lines of the server-sent event stream r without their line endings. Raises check_sse_line's errors, and
+    http.client.IncompleteRead for a body that ends before its Content-Length."""
+    total = 0
+    while line := r.readline(MAX_RESPONSE_BYTES + 1):
+        total += len(line)
+        check_sse_line(line, total, stop)
+        yield line.removesuffix(b"\n").removesuffix(b"\r")
+    if getattr(r, "length", None):  # http.client raises this for a short chunked body, but not for a short readline()
+        raise http.client.IncompleteRead(b"", r.length)
+
+
+def check_sse_line(line, total, stop):
+    """Check a line just read from a stream, after total bytes of it. Raises Interrupted as soon as the stop event
+    (Ctrl-C) is set, ValueError for a line over MAX_RESPONSE_BYTES or a stream over MAX_STREAM_BYTES."""
+    if stop.is_set():
+        raise Interrupted
+    if total > MAX_STREAM_BYTES:
+        raise ValueError(f"streamed reply exceeds {MAX_STREAM_BYTES} bytes")
+    if len(line) > MAX_RESPONSE_BYTES:  # cut off by the limit: the rest of the line would be read as a new one
+        raise ValueError(f"streamed event exceeds {MAX_RESPONSE_BYTES} bytes")
+
+
+def sse_events(r, stop):
+    """The data of each server-sent event in the response r, as bytes (several data lines of one event joined by
+    newlines). Other fields (event:, id:, retry:) and comments are ignored. Raises sse_lines' errors, and ValueError
+    for an event over MAX_RESPONSE_BYTES."""
+    data, size = [], 0
+    for line in sse_lines(r, stop):
+        if line.startswith(b"data:"):
+            value = line[5:].removeprefix(b" ")
+            size = event_size(size, value)
+            data.append(value)
+        elif not line:  # a blank line ends the event
+            yield from joined_event(data)
+            data, size = [], 0
+    yield from joined_event(data)  # the stream may end without the event's blank line
+
+
+def event_size(size, value):
+    """The size of an event of size bytes so far after adding the data line value. Raises ValueError over
+    MAX_RESPONSE_BYTES."""
+    size += len(value) + 1
+    if size > MAX_RESPONSE_BYTES:
+        raise ValueError(f"streamed event exceeds {MAX_RESPONSE_BYTES} bytes")
+    return size
+
+
+def joined_event(data):
+    """The event made of the data lines, as a list of its data (empty without data lines)."""
+    return [b"\n".join(data)] if data else []
+
+
+def chunk_delta(chunk):
+    """The text, reasoning and finish reason of a decoded streamed chunk's first choice ("", "", None for a chunk
+    without choices, such as the usage chunk). Raises ValueError for an error chunk and KeyError, IndexError,
+    TypeError or AttributeError if it doesn't have the expected shape."""
+    checked_type(chunk, dict, "chunk")
+    if chunk.get("error") is not None:
+        raise ValueError(f"error in the stream: {json.dumps(chunk['error'])[:300]}")
+    choices = checked_type(chunk.get("choices") or [], list, "choices")
+    if not choices:
+        return "", "", None
+    choice = checked_type(choices[0], dict, "choice")
+    delta = checked_type(choice.get("delta") or {}, dict, "delta")
+    finish = checked_finish(choice) if choice.get("finish_reason") != "" else None  # some servers send "", not null
+    return checked_type(delta.get("content") or "", str, "content"), reply_reasoning(delta), finish
+
+
+class StreamedReply:
+    """The parts of a streamed chat completion received so far: text and reasoning (each kept up to just over
+    MAX_CONTENT_CHARS), finish reason, usage (from the last chunk that has it) and the time to the first token."""
+
+    def __init__(self):
+        self.text, self.text_chars = [], 0
+        self.reasoning, self.reasoning_chars = [], 0
+        self.finish, self.usage, self.first_token = None, {}, None
+
+    def add(self, chunk, seconds):
+        """Add a decoded chunk that arrived seconds after the request started. Raises chunk_delta's errors."""
+        text, reasoning, finish = chunk_delta(chunk)
+        if chunk.get("usage") is not None:
+            self.usage = valid_counts(checked_type(chunk["usage"], dict, "usage"))
+        # The first chunk with output (or the end of an empty reply), not a first chunk with only the role.
+        if self.first_token is None and any((text, reasoning, finish is not None)):
+            self.first_token = seconds
+        self.finish = finish or self.finish
+        if text:
+            self.text.append(text)
+            self.text_chars += len(text)
+        if reasoning and self.reasoning_chars <= MAX_CONTENT_CHARS:  # save_reasoning cuts it anyway
+            self.reasoning.append(reasoning)
+            self.reasoning_chars += len(reasoning)
+
+    def result(self, seconds):
+        """chat()'s result for the reply, which took seconds. A reply whose usage reports reasoning tokens that the
+        stream didn't carry (hidden reasoning) has no time to the first token: that came only after the reasoning."""
+        text, reasoning = utf8_safe("".join(self.text)), utf8_safe("".join(self.reasoning))
+        hidden_reasoning = not self.reasoning and (reasoning_tokens(self.usage) or 0) > 0
+        first_token = None if hidden_reasoning else self.first_token
+        return ChatResult(text, self.finish, self.usage, None, seconds, reasoning, first_token)
+
+
+def read_stream(client, r, t0):
+    """chat()'s result for the streamed reply r to a request sent at time t0 (time.monotonic). Reading stops early
+    once the text exceeds MAX_CONTENT_CHARS (the caller rejects the reply) or another model answers. Raises
+    ValueError for an error chunk, malformed JSON, an oversized event or stream, or a stream without a finish reason:
+    unlike a whole JSON reply, a stream can be cut short (also by an intermediary that still sends the end event),
+    and a cut-off reply mustn't be scored as the model's. Raises Interrupted when the run is interrupted."""
+    reply = StreamedReply()
+    for data in stream_data(r, client.stop):
+        error = add_chunk(client, reply, decode_json("the stream", data), time.monotonic() - t0)
+        if error:
+            return request_failed(error, time.monotonic() - t0)
+        if reply.text_chars > MAX_CONTENT_CHARS:
+            return reply.result(time.monotonic() - t0)
+    if reply.finish is None:
+        raise ValueError("the stream ended without a finish reason")
+    return reply.result(time.monotonic() - t0)
+
+
+def stream_data(r, stop):
+    """The data of the stream r's events up to its end event ([DONE]); empty events (keep-alives) are left out. Raises
+    sse_events' errors."""
+    for data in map(bytes.strip, sse_events(r, stop)):
+        if data == SSE_DONE:
+            return
+        if data:
+            yield data
+
+
+def add_chunk(client, reply, chunk, seconds):
+    """Add a decoded chunk that arrived seconds after the request started to reply (a StreamedReply). Returns the
+    error that ends the request ("bad_response" for a malformed chunk, "wrong_model"), or None. Raises ValueError for
+    an error chunk."""
+    try:
+        reply.add(chunk, seconds)
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        log(f"{client.label}: bad response: {type(e).__name__}: {e}: {json.dumps(chunk)[:300]}", err=True)
+        return "bad_response"
+    if answered_by_other_model(client, chunk):  # a dict: add() checked it
+        return "wrong_model"
+    return None
+
+
+def post_chat(client, payload, t0):
+    """POST a chat completion request sent at time t0 (time.monotonic). Returns chat()'s result for a streamed
+    reply, otherwise the decoded JSON reply (also when the server answers a streaming request with a plain one).
+    Raises http_json's and read_stream's errors."""
+    url, opts = f"{client.base}/chat/completions", client.opts
+    if not payload.get("stream"):
+        return http_json(url, payload, timeout=opts.timeout, api_key=opts.api_key)
+    with http_open(url, payload, timeout=opts.timeout, api_key=opts.api_key) as r:
+        if r.headers.get_content_type() == "text/event-stream":
+            return read_stream(client, r, t0)
+        body = read_capped(r, MAX_RESPONSE_BYTES + 1)
+    return decode_json(url, body)
 
 
 def chat(client, payload):
-    """POST one chat completion for client (a ModelClient). Returns (text, finish_reason, usage, error, seconds,
-    reasoning); seconds is the duration of the last HTTP request alone, without the waits for an unreachable or
-    rate-limiting server, and reasoning is the reasoning returned beside the text ("" if none). error is None for a
-    usable reply; otherwise it is the row's finish_reason for a failure that is the model's (or its loader's)
-    problem rather than the server's: "timeout", "http_<code>", "bad_response", "disconnected" or "wrong_model"
-    (the reply came from another model the endpoint lists). A request refused with HTTP 429 is sent again after a
-    wait (rate_limit_wait), up to len(RATE_LIMIT_RETRY_DELAYS_S) times, before it fails as "http_429". If the server itself is unreachable,
-    wait and retry the same request; raise ServerDown when it stays down, Interrupted if the run is interrupted while waiting or during the request:
+    """POST one chat completion for client (a ModelClient), streamed if the payload asks for it (post_chat). Returns
+    a ChatResult; its seconds are the duration of the last HTTP request alone, without the waits for an unreachable
+    or rate-limiting server. Its error is None for a usable reply; otherwise it is the row's finish_reason for a
+    failure that is the model's (or its loader's) problem rather than the server's: "timeout", "http_<code>",
+    "bad_response", "disconnected" or "wrong_model" (the reply came from another model the endpoint lists). A request
+    refused with HTTP 429 is sent again after a wait (rate_limit_wait), up to len(RATE_LIMIT_RETRY_DELAYS_S) times,
+    before it fails as "http_429". If the server itself is unreachable, wait and retry the same request; raise
+    ServerDown when it stays down, Interrupted if the run is interrupted while waiting or during the request:
     Ctrl-C may also have stopped a server started from the same terminal, so an error then says nothing about
     the model, and a row written after Ctrl-C could land after the summary."""
     result = send_chat(client, payload)
@@ -1952,7 +2152,7 @@ def request_chat(client, payload):
     for delay in (*SERVER_RETRY_DELAYS_S, None):
         t0 = time.monotonic()
         try:
-            resp = http_json(f"{client.base}/chat/completions", payload, timeout=opts.timeout, api_key=opts.api_key)
+            resp = post_chat(client, payload, t0)
         except urllib.error.HTTPError as e:  # the server answered: model failed to load, crashed, prompt too long
             return http_error_result(label, e, time.monotonic() - t0)
         except TimeoutError:  # raised directly only while waiting for the reply: the model was too slow
@@ -1962,10 +2162,10 @@ def request_chat(client, payload):
             if connection_lost(client, e, delay):
                 return request_failed("disconnected", time.monotonic() - t0)
             continue
-        except ValueError as e:  # invalid JSON, truncated body or a reply over MAX_RESPONSE_BYTES
+        except ValueError as e:  # invalid JSON, truncated body, oversized reply or an error in the stream
             log(f"{label}: bad response: {e}", err=True)
             return request_failed("bad_response", time.monotonic() - t0)
-        return parse_reply(client, resp, time.monotonic() - t0)
+        return resp if isinstance(resp, ChatResult) else parse_reply(client, resp, time.monotonic() - t0)
     raise AssertionError("unreachable")
 
 
@@ -2000,6 +2200,15 @@ def add_usage(result, usage, request_seconds, reasoning_complete):
     reasoning_complete = reasoning_complete and reasoning is not None
     result["reasoning_tokens"] = (result["reasoning_tokens"] or 0) + reasoning if reasoning_complete else None
     return reasoning_complete
+
+
+def add_prompt_time(result, usage, first_token, prompt_complete):
+    """Add one reply's time to the first token to the trial's prompt_seconds. Returns whether every reply so far
+    reported its completion tokens and had a first token (was streamed): only then is prompt_seconds known, and its
+    replies are the ones usage_seconds covers, so the two together give the generation speed. None is an empty cell."""
+    prompt_complete = prompt_complete and first_token is not None and usage.get("completion_tokens") is not None
+    result["prompt_seconds"] = (result["prompt_seconds"] or 0) + first_token if prompt_complete else None
+    return prompt_complete
 
 
 def check_reply(task, text, adir):
@@ -2040,6 +2249,7 @@ class Trial:
         ]
         self.result = skipped_result(None, None)
         self.reasoning_complete = True  # every reply so far reported its reasoning tokens (add_usage)
+        self.prompt_complete = True  # every reply so far had a time to its first token (add_prompt_time)
 
     def run(self):
         """Run the attempts the trial needs. Returns the result fields of its CSV row."""
@@ -2051,6 +2261,8 @@ class Trial:
         result = self.result
         result["seconds"] = round(result["seconds"], 2)
         result["usage_seconds"] = round(result["usage_seconds"], 4)  # 0.1 ms: fast replies don't round to 0
+        if result["prompt_seconds"] is not None:
+            result["prompt_seconds"] = round(result["prompt_seconds"], 4)
         return result
 
     def attempt(self, attempt):
@@ -2084,10 +2296,12 @@ class Trial:
         if client.stop.is_set():
             raise Interrupted
         payload = {**opts.params, "model": client.model, "max_tokens": opts.max_tokens, "messages": self.messages}
+        if opts.stream:
+            payload |= {"stream": True, "stream_options": {"include_usage": True}}
         log(f"{client.label}: attempt {attempt}/{opts.attempts}, waiting for response...", err=True)
         t0 = time.monotonic()
         try:
-            text, finish, usage, error, request_seconds, reasoning = chat(client, payload)
+            text, finish, usage, error, request_seconds, reasoning, first_token = chat(client, payload)
         finally:
             result["seconds"] += time.monotonic() - t0  # all waiting, including for an unreachable server
         result["attempts"] = attempt
@@ -2096,6 +2310,7 @@ class Trial:
             return None
         result["finish_reason"] = finish
         self.reasoning_complete = add_usage(result, usage, request_seconds, self.reasoning_complete)
+        self.prompt_complete = add_prompt_time(result, usage, first_token, self.prompt_complete)
         if len(text) > MAX_CONTENT_CHARS:  # counted as failure, nothing written to disk
             log(f"{client.label}: response exceeds {MAX_CONTENT_CHARS} chars", err=True)
             result["finish_reason"], result["fail_stage"] = "oversized", "request"
@@ -2141,12 +2356,13 @@ CONTEXT_CHECK_PREFIX = "Reply with OK. Ignore the following text.\n\n"
 def check_context(client, base_tokens):
     """Check that the model's context holds context_needed(opts) tokens. Tokenizers differ, so first
     measure tokens per filler word, then send a prompt of the needed size and compare the prompt tokens
-    the server reports. Returns "ok", "short:<reported tokens>", "rejected:<error>" or "unchecked"."""
+    the server reports. Returns (status, prompt tokens per second of the full-size prompt or None, see
+    prompt_speed); status is "ok", "short:<reported tokens>", "rejected:<error>" or "unchecked"."""
     if base_tokens and base_tokens >= context_needed(client.opts):  # the short prompt alone took that much context
-        return "ok"
+        return "ok", None
     per_word, status = tokens_per_word(client, base_tokens)
     if status:
-        return status
+        return status, None
     return check_full_context(client, base_tokens, per_word)
 
 
@@ -2194,13 +2410,40 @@ def counts_grew(base_tokens, sample_tokens):
 
 def check_full_context(client, base_tokens, per_word):
     """The second step of check_context: send a prompt of the needed size and compare the prompt tokens the server
-    reports with the expected count."""
+    reports with the expected count. Returns check_context's result."""
     label, need = client.label, context_needed(client.opts)
     target = need * (1 - CONTEXT_CHECK_MARGIN) - 1  # prompt tokens; the probe's reply takes one more
     words = max(1, math.floor((target - base_tokens) / per_word))
     expected = base_tokens + per_word * words
     log(f"{label}: checking that the context holds {need} tokens...", err=True)
-    usage, error = probe(client, CONTEXT_CHECK_PREFIX + filler(words))[2:4]
+    # A fresh marker after the fixed prefix, so a server can't answer from a prompt cache that still holds the same
+    # prompt from an earlier run: its time then measures prompt processing.
+    reply = probe(client, f"{CONTEXT_CHECK_PREFIX}{uuid.uuid4().hex[:8]}\n\n{filler(words)}")
+    status = full_context_status(client, reply, expected)
+    return status, prompt_speed(client, reply) if status == "ok" else None
+
+
+def prompt_speed(client, reply):
+    """Prompt tokens per second of the full-size context check probe's reply (a ChatResult), or None if the server
+    reports no prompt tokens: its time is almost all prompt processing (the prompt holds nearly the whole context,
+    the reply one token). Tokens the server reports as cached (usage.prompt_tokens_details.cached_tokens) don't
+    count."""
+    tokens = reply.usage.get("prompt_tokens")
+    details = reply.usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if valid_count(cached) and tokens is not None:
+        tokens = max(0, tokens - cached)
+    if not tokens or reply.seconds <= 0:
+        return None
+    speed = tokens / reply.seconds
+    log(f"{client.label}: processed the {tokens}-token prompt at {speed:.0f} tokens/s", err=True)
+    return round(speed, 1)
+
+
+def full_context_status(client, reply, expected):
+    """check_full_context's status for the full-size probe's reply (a ChatResult) and the expected prompt tokens."""
+    label, need = client.label, context_needed(client.opts)
+    usage, error = reply.usage, reply.error
     if error and not error.startswith("http_"):  # no answer to judge (timeout, dropped connection, bad reply)
         log(f"{label}: warning: can't check the context size (the {need}-token prompt failed: {error})", err=True)
         return "unchecked"
@@ -2231,17 +2474,18 @@ def check_full_context(client, base_tokens, per_word):
 
 def prepare_model(client):
     """Load the model with a tiny request, so load time isn't counted against its first task, and check its
-    context size unless disabled. Returns (load_seconds, context, error)."""
+    context size unless disabled. Returns (model_info, error): model_info holds the model's columns of every row
+    (load_seconds, context, pp_tok_per_s), error the warm-up's error (None if it worked)."""
     log(f"{client.label}: loading...", err=True)
     t0 = time.monotonic()
     usage, error = probe(client, "Reply with OK.")[2:4]
-    load_seconds = round(time.monotonic() - t0, 2)
+    info = {"load_seconds": round(time.monotonic() - t0, 2), "context": "unchecked", "pp_tok_per_s": None}
     if error:
-        return load_seconds, "unchecked", error
-    log(f"{client.label}: first reply after {load_seconds:.1f}s", err=True)
-    if not client.opts.context_check:
-        return load_seconds, "unchecked", None
-    return load_seconds, check_context(client, usage.get("prompt_tokens")), None
+        return info, error
+    log(f"{client.label}: first reply after {info['load_seconds']:.1f}s", err=True)
+    if client.opts.context_check:
+        info["context"], info["pp_tok_per_s"] = check_context(client, usage.get("prompt_tokens"))
+    return info, None
 
 
 class BeforeModelFailed(Exception):
@@ -2417,15 +2661,19 @@ def skipped_result(finish_reason, fail_stage):
         "reasoning_tokens": None,
         "seconds": 0.0,
         "usage_seconds": 0.0,
+        "prompt_seconds": None,
         "finish_reason": finish_reason,
         "fail_stage": fail_stage,
     }
 
 
 INT_FIELDS = ("repeat", "passed", "passed_on", "attempts")
+INT_DEFAULTS = {"repeat": 1}  # values of empty or missing INT_FIELDS cells other than 0: rows of one round
 # Token count columns and their value when empty: a missing reasoning count is unknown (None), not zero.
 TOKEN_FIELDS = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": None}
 FLOAT_FIELDS = ("seconds", "load_seconds")
+# Number columns that are empty when unknown, also in rows from before the column existed.
+OPTIONAL_FLOAT_FIELDS = ("usage_seconds", "prompt_seconds", "pp_tok_per_s")
 # Trials with these finish reasons failed for reasons outside the model's reply; --resume runs them again (apart from
 # trials skipped by --max-length-finishes, see is_finished).
 RETRY_FINISHES = ("bad_response", "disconnected", "wrong_model", "skipped")
@@ -2472,25 +2720,35 @@ def results_row(raw, where):
 def convert_cells(row):
     """Convert a results row's numeric cells in place, filling in the defaults of columns it doesn't have."""
     for k in INT_FIELDS:
-        row[k] = int(row.get(k) or (1 if k == "repeat" else 0))
+        row[k] = int(row.get(k) or INT_DEFAULTS.get(k, 0))
     for k in FLOAT_FIELDS:
         row[k] = float(row.get(k) or 0)
+    fill_missing_cells(row)
+    for k, empty in TOKEN_FIELDS.items():
+        row[k] = token_count(row[k], empty)
+    # usage_seconds is empty in rows from before the column existed; summarize falls back to an estimate for them.
+    row |= {k: optional_float(row[k]) for k in OPTIONAL_FLOAT_FIELDS}
+
+
+def fill_missing_cells(row):
+    """Give a results row an empty cell for each column of FIELDS it doesn't have."""
     for k in FIELDS:
         if row.get(k) is None:
             row[k] = ""
-    for k, empty in TOKEN_FIELDS.items():
-        row[k] = token_count(row[k], empty)
-    # Empty in rows from before the column existed; summarize falls back to an estimate for them.
-    row["usage_seconds"] = float(row["usage_seconds"]) if row["usage_seconds"] else None
+
+
+def optional_float(cell):
+    """A number cell that may be empty, as a float or None."""
+    return float(cell) if cell else None
 
 
 def check_row_values(row, where):
     """Raise ValueError (naming where) for numbers no run writes, which would break the summary's arithmetic later:
-    passed other than 0 or 1, a negative count, or seconds that are negative, infinite or NaN."""
+    passed other than 0 or 1, a negative count, or seconds (or a speed) that are negative, infinite or NaN."""
     check_row_counts(row, where)
-    bad = next((k for k in (*FLOAT_FIELDS, "usage_seconds") if not valid_seconds(row[k])), None)
+    bad = next((k for k in (*FLOAT_FIELDS, *OPTIONAL_FLOAT_FIELDS) if not valid_seconds(row[k])), None)
     if bad:
-        raise ValueError(f"{where}: {bad} is {row[bad]}, not a number of seconds")
+        raise ValueError(f"{where}: {bad} is {row[bad]}, not a number from 0")
 
 
 def check_row_counts(row, where):
@@ -2637,8 +2895,7 @@ class EndpointRun:
         if opts.before_model:
             env = {"LLM_BENCH_ENDPOINT": name, "LLM_BENCH_URL": client.base, "LLM_BENCH_MODEL": model}
             run_before_model(client.label, opts.before_model, env, self.stop)
-        load_seconds, context, error = prepare_model(client)
-        model_info = {"load_seconds": load_seconds, "context": context}
+        model_info, error = prepare_model(client)
         if error:
             self.skip_rest(model, todo, (f"loading failed ({error})", error, "load"), model_info)
             return
@@ -2765,13 +3022,33 @@ def throughput(trials):
     return tokens / usage_seconds if usage_seconds and tokens else None
 
 
-def mean_reasoning_tokens(tasks):
-    """Reasoning tokens per round, summed over tasks ({task: rows}), or None unless every trial with a reply
-    reported them (see summarize)."""
+def complete_mean(tasks, key):
+    """A per-round mean of the column key (reasoning_tokens, prompt_seconds), summed over tasks ({task: rows}), or None
+    unless every trial with a reply has a value (see summarize)."""
     with_replies = [r for task_rows in tasks.values() for r in task_rows if got_reply(r)]
-    if not with_replies or any(r.get("reasoning_tokens") is None for r in with_replies):
+    if not with_replies or any(r.get(key) is None for r in with_replies):
         return None
-    return sum(row_mean(task_rows, "reasoning_tokens") for task_rows in tasks.values())
+    return sum(row_mean(task_rows, key) for task_rows in tasks.values())
+
+
+def generation_speed(trials):
+    """Completion tokens per second after the first token, over the trials whose prompt_seconds is known (see
+    summarize), or None without any."""
+    measured = [
+        (r["completion_tokens"], r["usage_seconds"] - r["prompt_seconds"])
+        for r in trials
+        if r.get("prompt_seconds") is not None and r.get("usage_seconds") is not None
+    ]
+    seconds = sum(sec for _, sec in measured)
+    tokens = sum(tokens for tokens, _ in measured)
+    return tokens / seconds if seconds > 0 and tokens else None
+
+
+def prompt_processing_speed(trials):
+    """The mean of the trials' pp_tok_per_s over their runs (each run measures it once per model), or None without
+    any."""
+    by_run = {r.get("run_id"): r["pp_tok_per_s"] for r in trials if r.get("pp_tok_per_s") is not None}
+    return sum(by_run.values()) / len(by_run) if by_run else None
 
 
 def got_reply(row):
@@ -2848,7 +3125,11 @@ def summarize(rows):
     without any. Rows from before usage_seconds existed count if they ended with a reply that reported usage
     (a reply has at least one token, so 0 means the server didn't say), with all their reply time.
     Reasoning tokens ("rt") are a mean per round like completion tokens, but only when every trial that got a reply
-    reported them (otherwise None: a partial count would be on another scale than completion tokens).
+    reported them (otherwise None: a partial count would be on another scale than completion tokens). Prompt seconds
+    ("prompt_s", the time to the first token of streamed replies) are a mean per round under the same rule.
+    Generation speed ("gtps") is completion tokens per second after the first token, from the trials that have
+    prompt_seconds (usage_seconds minus prompt_seconds); None without any. Prompt processing speed ("pp") is the
+    context check's prompt tokens per second (pp_tok_per_s), averaged over runs; None without any.
     Rows of failed requests that a later run replaced are left out (scored_trials); "retried" counts them.
     Seconds per pass ("spp") is reply time divided by passes, both per round, so the time of failed trials counts
     and passing more tasks lowers it; None without passes. Seconds per passing trial ("pps") divides only the time
@@ -2881,7 +3162,10 @@ def summarize(rows):
             "retried": sum(len(task_rows) for task_rows in all_tasks.values()) - len(trials),
             "per_task": {},
             "tps": throughput(trials),
-            "rt": mean_reasoning_tokens(tasks),
+            "rt": complete_mean(tasks, "reasoning_tokens"),
+            "prompt_s": complete_mean(tasks, "prompt_seconds"),
+            "gtps": generation_speed(trials),
+            "pp": prompt_processing_speed(trials),
         }
         for task, task_rows in tasks.items():
             add_task_scores(g, task, task_rows)
@@ -2908,14 +3192,22 @@ def lang_order(lang):
 
 def summary_layout(groups):
     """What the summary tables show: whether there are several rounds, an endpoint column (with one endpoint, it's
-    printed above the table instead), a settings column and reasoning tokens, and the languages that were run."""
+    printed above the table instead), a settings column, reasoning tokens, the times of streamed replies (prompt
+    seconds and generation speed) and the prompt processing speed, and the languages that were run."""
     return {
         "repeated": any(n > 1 for g in groups for n in g["trials"]),
         "show_endpoint": len({g["endpoint"] for g in groups}) > 1,
         "show_settings": len({g["settings"] for g in groups}) > 1,
-        "reasoning": any(g["rt"] is not None for g in groups),
+        "reasoning": any_known(groups, "rt"),
+        "streamed": any_known(groups, "prompt_s", "gtps"),
+        "pp": any_known(groups, "pp"),
         "langs": sorted({lang for g in groups for lang in g["langs"]}, key=lang_order),
     }
+
+
+def any_known(groups, *keys):
+    """Whether any group has a value (not None) for any of the keys."""
+    return any(g[k] is not None for g in groups for k in keys)
 
 
 MAX_LABEL_CHARS = 60  # longest endpoint or model name shown in summary tables and notes; longer ones end in "…"
@@ -2988,10 +3280,21 @@ def summary_row(g, layout):
     cells += [f"{g['pt']:.0f}", f"{g['ct']:.0f}"]
     if layout["reasoning"]:
         cells.append("-" if g["rt"] is None else f"{g['rt']:.0f}")
-    cells += [f"{g['s']:.1f}", "-" if g["spp"] is None else f"{g['spp']:.1f}"]
-    cells.append("-" if g["pps"] is None else f"{g['pps']:.1f}")
-    cells += ["-" if g["tps"] is None else f"{g['tps']:.1f}", f"{g['load']:.1f}"]
+    cells.append(f"{g['s']:.1f}")
+    if layout["streamed"]:
+        cells.append(optional_cell(g["prompt_s"]))
+    cells += [optional_cell(g["spp"]), optional_cell(g["pps"]), optional_cell(g["tps"])]
+    if layout["streamed"]:
+        cells.append(optional_cell(g["gtps"]))
+    if layout["pp"]:
+        cells.append(optional_cell(g["pp"], 0))
+    cells.append(f"{g['load']:.1f}")
     return cells
+
+
+def optional_cell(value, digits=1):
+    """A summary number with the given decimals, or "-" when it's unknown (None)."""
+    return "-" if value is None else f"{value:.{digits}f}"
 
 
 def summary_cells(groups, layout):
@@ -3003,7 +3306,12 @@ def summary_cells(groups, layout):
         + (["rounds"] if layout["repeated"] else [])
         + ["pass@1", "passed", *map(display_label, layout["langs"]), "prompt_tok", "compl_tok"]
         + (["reason_tok"] if layout["reasoning"] else [])
-        + ["sec", "s/pass", "pass_sec", "tok/s", "load"]
+        + ["sec"]
+        + (["prompt_s"] if layout["streamed"] else [])
+        + ["s/pass", "pass_sec", "tok/s"]
+        + (["gen_tok/s"] if layout["streamed"] else [])
+        + (["pp_tok/s"] if layout["pp"] else [])
+        + ["load"]
     )
     return header, [summary_row(g, layout) for g in groups], len(text)
 
@@ -3038,9 +3346,12 @@ def summary_records(groups, layout):
             "completion_tokens": num(g["ct"], 1),
             "reasoning_tokens": num(g["rt"], 1),
             "seconds": num(g["s"], 2),
+            "prompt_seconds": num(g["prompt_s"], 2),
             "seconds_per_pass": num(g["spp"], 2),
             "pass_seconds": num(g["pps"], 2),
             "tok_per_s": num(g["tps"], 1),
+            "gen_tok_per_s": num(g["gtps"], 1),
+            "pp_tok_per_s": num(g["pp"], 1),
             "load_seconds": num(g["load"], 2),
         }
         records.append(rec)
@@ -3394,6 +3705,13 @@ def add_request_args(ap):
         metavar="KEY=VALUE",
         help="extra request parameter, e.g. top_p=0.9 or seed=1 (VALUE is parsed as JSON when "
         "possible). Repeatable. Recorded in the results",
+    )
+    ap.add_argument(
+        "--no-stream",
+        dest="stream",
+        action="store_false",
+        help="don't stream replies (for servers that stream without reporting token usage); without streaming, "
+        "the time to the first token (prompt_seconds) isn't measured",
     )
 
 

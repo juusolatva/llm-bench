@@ -223,9 +223,12 @@ def test_print_summary_csv(capsys):
         "completion_tokens": "200.0",
         "reasoning_tokens": "26.0",
         "seconds": "6.0",
+        "prompt_seconds": "",  # not streamed
         "seconds_per_pass": "4.0",
         "pass_seconds": "2.67",  # passed trials' time per round (4/2 + 2) over passes per round (1.5)
         "tok_per_s": "30.0",
+        "gen_tok_per_s": "",
+        "pp_tok_per_s": "",  # no context check speed
         "load_seconds": "2.0",
     }
     assert "row(s) from older versions" in err  # notes go to stderr, so stdout stays a CSV file

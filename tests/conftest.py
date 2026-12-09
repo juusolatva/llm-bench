@@ -108,7 +108,7 @@ class MockHandler(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         reply = self._probe(req) if req.get("max_tokens") == 1 else self._next_reply(req)
         if reply is not None:
-            self._answer(reply)
+            self._answer(reply, req)
 
     def _next_reply(self, req):
         """The next scripted reply to a chat request ("" once they run out)."""
@@ -145,12 +145,16 @@ class MockHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _answer(self, reply):
-        """Answer a chat request or probe with reply: a Reply or a completion text."""
+    def _answer(self, reply, req):
+        """Answer a chat request or probe with reply: a Reply or a completion text, streamed if the request asks for
+        it and the server streams (MockServer.streams)."""
         if isinstance(reply, Reply):
             if self._send_reply(reply):
                 return
             reply = reply.text
+        if req.get("stream") and self.server.mock.streams:
+            self._stream(reply, req)
+            return
         self._send(
             200,
             {
@@ -158,6 +162,28 @@ class MockHandler(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5},
             },
         )
+
+    def _stream(self, text, req):
+        """Stream a completion text as server-sent events, the way OpenAI-compatible servers do: a chunk with only the
+        role, the text in two pieces, the finish reason, the usage chunk if the request asks for it (and
+        MockServer.stream_usage) and the end event. The connection's end delimits the body (HTTP/1.0)."""
+        mid = len(text) // 2
+        chunks = [{"role": "assistant", "content": ""}, {"content": text[:mid]}, {"content": text[mid:]}]
+        events = [{"model": "test/model", "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in chunks]
+        events.append({"model": "test/model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+        options = req.get("stream_options") or {}
+        if options.get("include_usage") and self.server.mock.stream_usage:
+            events.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(sse_body(*events))
+
+
+def sse_body(*events):
+    """A server-sent event stream of the events (JSON objects, or raw data as bytes), ended by "data: [DONE]"."""
+    data = [e if isinstance(e, bytes) else json.dumps(e).encode() for e in events]
+    return b"".join(b"data: " + d + b"\n\n" for d in data) + b"data: [DONE]\n\n"
 
 
 @dataclass(eq=False)
@@ -170,7 +196,9 @@ class MockServer:
     (a Reply) replaces the answer to every probe (e.g. a model that fails to load); a list of Replies answers
     the probes in order, the last one repeating. `models_reply` (a Reply) replaces the answer to GET /models;
     a list of Replies answers them in order, the last one repeating, and None in it means the normal list.
-    The paths of GET requests are kept in `gets`."""
+    The paths of GET requests are kept in `gets`. A completion text is streamed when the request asks for it, unless
+    `streams` is False (a server that ignores "stream"); `stream_usage` False leaves out the usage chunk (a server
+    that ignores "stream_options")."""
 
     models: tuple | list = ("test/model",)
     replies: tuple | list = ()
@@ -179,6 +207,8 @@ class MockServer:
     reject_over: int | None = None
     probe_reply: Reply | list | None = None
     models_reply: Reply | list | None = None
+    streams: bool = True
+    stream_usage: bool = True
 
     def __post_init__(self):
         self.models = list(self.models)
@@ -270,6 +300,7 @@ def opts(**kwargs):
         "resume": False,
         "max_length_finishes": None,
         "before_model": None,
+        "stream": True,
     }
     return SimpleNamespace(**{**defaults, **kwargs})
 
