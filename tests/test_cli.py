@@ -102,6 +102,8 @@ def test_cli_accepts_a_matching_temperature_param(monkeypatch, temperature, para
         ["--param", "noequals"],
         ["--param", "max_tokens=5"],
         ["--param", "model=x"],
+        ["--param", "stream=false"],  # use --no-stream
+        ["--param", 'stream_options={"include_usage": false}'],
         ["--temperature", "0.2", "--param", "temperature=0.5"],
         ["--temperature", "0", "--param", "temperature=false"],  # False == 0 in Python, not in JSON
         ["--temperature", "1", "--param", "temperature=true"],
@@ -199,6 +201,13 @@ def test_cli_summary_ignores_endpoints_from_the_environment(monkeypatch, capsys,
 def test_cli_accepts_a_repeated_identical_param(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["llm_bench.py", "localhost:1", "--param", "seed=1", "--param", "seed=1"])
     assert llm_bench.parse_args().params == {"seed": 1}
+
+
+def test_cli_streams_unless_no_stream(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["llm_bench.py", "localhost:1"])
+    assert llm_bench.parse_args().stream is True
+    monkeypatch.setattr(sys, "argv", ["llm_bench.py", "localhost:1", "--no-stream"])
+    assert llm_bench.parse_args().stream is False
 
 
 def test_cli_rejects_unknown_format(monkeypatch, tmp_path):

@@ -371,8 +371,7 @@ def test_usage_seconds_use_the_request_time_from_chat(monkeypatch, mock_server, 
 
     def chat_with_slow_server(*args):  # 0.3 s of waiting for the server around a request it says took 0.0004 s
         time.sleep(0.3)
-        text, finish, usage, error, _, reasoning = real_chat(*args)
-        return text, finish, usage, error, 0.0004, reasoning
+        return real_chat(*args)._replace(seconds=0.0004)
 
     s = mock_server(replies=[usage_reply()])
     monkeypatch.setattr(llm_bench, "chat", chat_with_slow_server)

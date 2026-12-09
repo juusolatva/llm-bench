@@ -113,7 +113,7 @@ def test_chat_rejects_an_invalid_finish_reason(mock_server, finish):
 def test_chat_replaces_lone_surrogates(mock_server):
     # JSON allows "\ud800", which Python can't write as UTF-8 to the transcript or the solution file.
     s = mock_server(replies=[Reply(body=b'{"choices": [{"message": {"content": "a\\ud800b"}}]}')])
-    text, finish, _, error, _, _ = chat(s)
+    text, finish, _, error, _, _ = chat(s)[:6]
     assert (text, finish, error) == ("a?b", None, None)
     text.encode()
 
@@ -141,7 +141,7 @@ def test_chat_timeout(mock_server):
 
 def test_chat_success(mock_server):
     s = mock_server(replies=["hello"])
-    text, finish, usage, error, seconds, reasoning = chat(s)
+    text, finish, usage, error, seconds, reasoning = chat(s)[:6]
     assert (text, finish, usage, error) == ("hello", "stop", {"prompt_tokens": 10, "completion_tokens": 5}, None)
     assert reasoning == ""  # none returned
     assert 0 < seconds < 5  # duration of the request
@@ -168,7 +168,7 @@ def test_chat_request_seconds_exclude_server_retry_waits(monkeypatch):
         monkeypatch.setattr(llm_bench, "http_json", flaky_http_json)
         monkeypatch.setattr(llm_bench, "server_reachable", lambda *a: False)
         monkeypatch.setattr(llm_bench, "SERVER_RETRY_DELAYS_S", (0.5,))
-        text, _, _, error, seconds, _ = chat(s)
+        text, _, _, error, seconds, _ = chat(s)[:6]
     assert (text, error) == ("hello", None)
     assert seconds < 0.4  # the 0.5 s wait for the server isn't part of the request
 
@@ -205,7 +205,7 @@ def rate_limited(retry_after=None):
 def test_chat_retries_a_rate_limited_request_after_retry_after(mock_server, capsys):
     s = mock_server(replies=[rate_limited("7"), rate_limited("1.2"), "hello"])
     stop = RecordingStop()
-    text, _, _, error, _, _ = chat_with(s, stop)
+    text, _, _, error, _, _ = chat_with(s, stop)[:6]
     assert (text, error) == ("hello", None)
     assert stop.waits == [7, 2]  # Retry-After rounded up
     assert len(s.requests) == 3
@@ -232,7 +232,7 @@ def test_chat_seconds_are_the_last_request_after_rate_limit_retries(monkeypatch)
     monkeypatch.setattr(llm_bench, "http_json", http_json)
     monkeypatch.setattr(llm_bench, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     stop = RecordingStop()
-    text, _, _, error, seconds, _ = llm_bench.chat(client("http://gpu-box/v1", stop), {"model": "test/model"})
+    text, _, _, error, seconds, _ = llm_bench.chat(client("http://gpu-box/v1", stop), {"model": "test/model"})[:6]
     assert (text, error, seconds) == ("hello", None, 0.5)
     assert stop.waits == [3, 3]
     assert len(calls) == 3
@@ -343,7 +343,7 @@ def message_reply(message, **fields):
 )
 def test_chat_returns_the_reasoning_beside_the_content(mock_server, message, want):
     s = mock_server(replies=[message_reply(message)])
-    text, finish, _, error, _, reasoning = chat(s)
+    text, finish, _, error, _, reasoning = chat(s)[:6]
     assert (text, finish, error, reasoning) == ("x", "stop", None, want)
     reasoning.encode()
 

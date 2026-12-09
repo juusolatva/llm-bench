@@ -117,10 +117,10 @@ def test_full_size_prompt_leaves_room_for_the_probe_reply(monkeypatch):
         tokens = 10 + len(content.removeprefix(llm_bench.CONTEXT_CHECK_PREFIX).split())
         if tokens + 1 > need:
             return llm_bench.request_failed("http_400", 0.1)
-        return "", "length", {"prompt_tokens": tokens, "completion_tokens": 1}, None, 0.1, ""
+        return llm_bench.ChatResult("", "length", {"prompt_tokens": tokens, "completion_tokens": 1}, None, 0.1, "")
 
     monkeypatch.setattr(llm_bench, "probe", probe)
-    assert llm_bench.check_full_context(client, 10, 1.0) == "ok"
+    assert llm_bench.check_full_context(client, 10, 1.0)[0] == "ok"
 
 
 def test_default_max_tokens_fill_a_32k_context():
