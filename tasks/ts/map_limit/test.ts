@@ -22,10 +22,12 @@ function harness_deferred<R>(): harness_Deferred<R> {
   return { promise, resolve, reject };
 }
 
-/** Lets every pending promise reaction run, and a continuation the solution schedules with setTimeout(..., 0). */
+/** Lets every pending promise reaction run, and continuations the solution schedules with setTimeout(..., 0), even
+ * chained ones: 10 timer turns (no real delays). */
 async function harness_flush(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  for (let turn = 0; turn < 10; turn++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
 }
 
 /** Records the calls of fn; each call returns a promise the scenario settles by hand. */

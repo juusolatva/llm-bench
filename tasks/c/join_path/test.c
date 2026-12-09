@@ -1,4 +1,7 @@
 #include <dlfcn.h>
+/* Weak, so the harness still links where dlopen needs -ldl (glibc < 2.34); it then skips the libubsan step. */
+#pragma weak dlopen
+#pragma weak dlsym
 #include <sanitizer/common_interface_defs.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,12 +32,16 @@ static void harness_t(const char *a, const char *b, const char *want) {
     }
     free(r); free(ha); free(hb);
 }
+/* Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports), so it is set
+   there too. */
+static void harness_set_death_callback(void (*cb)(void)) {
+    __sanitizer_set_death_callback(cb);
+    void *ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : NULL;
+    void (*set)(void (*)(void)) = ub ? (void (*)(void (*)(void)))dlsym(ub, "__sanitizer_set_death_callback") : NULL;
+    if (set) set(cb);
+}
 int main(void) {
-    __sanitizer_set_death_callback(harness_on_death);
-    /* libubsan keeps its own death callback (for UBSan reports): set it too. */
-    void *harness_ub = dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD);
-    void (*harness_set)(void (*)(void)) = harness_ub ? (void (*)(void (*)(void)))dlsym(harness_ub, "__sanitizer_set_death_callback") : NULL;
-    if (harness_set) harness_set(harness_on_death);
+    harness_set_death_callback(harness_on_death);
     harness_t("usr", "bin", "usr/bin");
     harness_t("usr/", "bin", "usr/bin");
     harness_t("usr///", "bin", "usr/bin");

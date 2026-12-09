@@ -2,6 +2,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+// Weak, so the harness still links where dlopen needs -ldl (glibc < 2.34); it then skips the libubsan step.
+#pragma weak dlopen
+#pragma weak dlsym
 #include <sanitizer/common_interface_defs.h>
 #include <string>
 #include <utility>
@@ -12,7 +15,16 @@
 // The operation in progress, named when a sanitizer stops the program (its report names only lines of the harness).
 static const char* harness_doing = "";
 static void harness_on_death(void) {
-    std::fprintf(stderr, "the sanitizer stopped the program during: %s\n", harness_doing);
+    std::fprintf(stderr, "the sanitizer stopped the program during, or while the harness checked the result of: %s\n", harness_doing);
+}
+
+// Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports, such as memcpy
+// from a null pointer), so it is set there too.
+static void harness_set_death_callback(void (*cb)()) {
+    __sanitizer_set_death_callback(cb);
+    void* ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : nullptr;
+    auto set = ub ? reinterpret_cast<void (*)(void (*)())>(dlsym(ub, "__sanitizer_set_death_callback")) : nullptr;
+    if (set) set(cb);
 }
 
 // b[i] as an int for failure messages; -1 if i >= b.size() (the solution's size() may be wrong).
@@ -44,12 +56,7 @@ static std::string harness_desc(const Buffer& b) {
 }
 
 int main() {
-    __sanitizer_set_death_callback(harness_on_death);
-    // libubsan keeps its own death callback (for UBSan reports, such as memcpy from a null pointer): set it too.
-    if (void* h = dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD)) {
-        auto set_cb = reinterpret_cast<void (*)(void (*)())>(dlsym(h, "__sanitizer_set_death_callback"));
-        if (set_cb) set_cb(harness_on_death);
-    }
+    harness_set_death_callback(harness_on_death);
     harness_doing = "Buffer a(4)";
     Buffer a(4);
     HARNESS_CHECK(harness_holds(a, std::string(4, '\0')), "Buffer a(4): %s; want size() 4 and zero-filled",

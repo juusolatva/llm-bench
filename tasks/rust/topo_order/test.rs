@@ -50,9 +50,14 @@ mod harness_tests {
         });
         match rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(got) => got,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                "topo_order({}, {}) didn't return within 5 s (it must terminate on every input, including cycles, \
-                 and run in O((n + m) log n))", n, what),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The hung call can't be stopped: report it and end the test process, so it can't slow down or
+                // crash the other tests (stderr directly, because libtest prints a panic message only at the end).
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "harness: topo_order({}, {}) didn't return within 5 s (it must \
+                    terminate on every input, including cycles, and run in O((n + m) log n))", n, what);
+                std::process::exit(101)
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("topo_order({}, {}) panicked", n, what),
         }
     }

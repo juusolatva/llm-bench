@@ -1,4 +1,7 @@
 #include <dlfcn.h>
+/* Weak, so the harness still links where dlopen needs -ldl (glibc < 2.34); it then skips the libubsan step. */
+#pragma weak dlopen
+#pragma weak dlsym
 #include <sanitizer/common_interface_defs.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -15,15 +18,19 @@ void iv_free(intvec *v);
 /* The operation in progress, named when a sanitizer stops the program (its report names only lines of the harness). */
 static const char *harness_doing = "";
 static void harness_on_death(void) {
-    fprintf(stderr, "the sanitizer stopped the program during: %s\n", harness_doing);
+    fprintf(stderr, "the sanitizer stopped the program during, or while the harness checked the result of: %s\n", harness_doing);
 }
 
+/* Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports), so it is set
+   there too. */
+static void harness_set_death_callback(void (*cb)(void)) {
+    __sanitizer_set_death_callback(cb);
+    void *ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : NULL;
+    void (*set)(void (*)(void)) = ub ? (void (*)(void (*)(void)))dlsym(ub, "__sanitizer_set_death_callback") : NULL;
+    if (set) set(cb);
+}
 int main(void) {
-    __sanitizer_set_death_callback(harness_on_death);
-    /* libubsan keeps its own death callback (for UBSan reports): set it too. */
-    void *harness_ub = dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD);
-    void (*harness_set)(void (*)(void)) = harness_ub ? (void (*)(void (*)(void)))dlsym(harness_ub, "__sanitizer_set_death_callback") : NULL;
-    if (harness_set) harness_set(harness_on_death);
+    harness_set_death_callback(harness_on_death);
     harness_doing = "iv_init(v); iv_remove_at(v, 0) on an empty vector";
     intvec e; iv_init(&e);
     int rc = iv_remove_at(&e, 0);
@@ -43,7 +50,7 @@ int main(void) {
     for (size_t j = 0; j < n; j++)
         HARNESS_CHECK(v.data[j] == ref[j], "after pushing 0..999: data[%zu] = %d, want %d", j, v.data[j], ref[j]);
     size_t idx[] = {0, 998, 500, 1, 250};
-    char doing[96];
+    char doing[160];
     char done[64] = "";               /* indices removed so far, for messages */
     for (size_t k = 0; k < sizeof idx / sizeof idx[0]; k++) {
         size_t i = idx[k] < n ? idx[k] : n - 1;

@@ -6,118 +6,113 @@ from solution import retry
 def harness_close(xs, ys):
     return len(xs) == len(ys) and all(math.isclose(x, y) for x, y in zip(xs, ys))
 
-harness_calls = []
-@retry(times=5, exceptions=(ValueError,), delay=0.5, backoff=2)
-def harness_flaky(x, y=0):
-    "doc here"
-    harness_calls.append(1)
-    if len(harness_calls) < 4:
-        raise ValueError("no")
-    return x + y
-harness_case = "retry(times=5, exceptions=(ValueError,), delay=0.5, backoff=2) on f(x, y=0) that raises ValueError three times, then returns x + y"
-harness_got = harness_flaky(1, y=2)
-assert harness_got == 3, f"{harness_case}: f(1, y=2) returned {harness_got!r}, want 3"
-assert len(harness_calls) == 4, f"{harness_case}: f was called {len(harness_calls)} times, want 4"
-assert harness_close(harness_sleeps, [0.5, 1.0, 2.0]), f"{harness_case}: time.sleep calls {harness_sleeps}, want [0.5, 1.0, 2.0]"
-assert harness_flaky.__name__ == "harness_flaky" and harness_flaky.__doc__ == "doc here", \
-    f"decorated function has __name__ {harness_flaky.__name__!r} and __doc__ {harness_flaky.__doc__!r}, want the name of the decorated function f ('harness_flaky') and 'doc here'"
-
-harness_sleeps.clear(); harness_errs = []
-@retry(times=3, exceptions=(KeyError, ValueError), delay=1, backoff=3)
-def harness_always():
-    harness_e = (KeyError, ValueError)[len(harness_errs) % 2](len(harness_errs)); harness_errs.append(harness_e); raise harness_e
-harness_case = "retry(times=3, exceptions=(KeyError, ValueError), delay=1, backoff=3) on f() that raises KeyError(0), ValueError(1), KeyError(2), ValueError(3), ... on successive calls"
-try:
-    harness_got = harness_always()
-except (KeyError, ValueError) as harness_e:
-    assert len(harness_errs) == 3 and harness_e is harness_errs[-1], \
-        f"{harness_case}: raised {harness_e!r} after {len(harness_errs)} calls, want KeyError(2), the exception from the 3rd and last call"
-else:
-    raise AssertionError(f"{harness_case}: returned {harness_got!r}, want the last KeyError re-raised")
-assert harness_close(harness_sleeps, [1, 3]), f"{harness_case}: time.sleep calls {harness_sleeps}, want [1, 3]"
-harness_sleeps.clear(); harness_errs.clear()
-try:
-    harness_got = harness_always()
-except (KeyError, ValueError):
-    pass
-else:
-    raise AssertionError(f"{harness_case}, calling the decorated f a second time: returned {harness_got!r}, want the last KeyError re-raised")
-assert len(harness_errs) == 3 and harness_close(harness_sleeps, [1, 3]), \
-    f"{harness_case}, calling the decorated f a second time: {len(harness_errs)} calls with time.sleep calls {harness_sleeps}, want 3 calls and [1, 3] (each call of the decorated function starts again with the initial delay)"
-
-harness_sleeps.clear(); harness_n = []
-@retry(times=5, exceptions=(ValueError,), delay=1)
-def harness_other():
-    harness_n.append(1); raise TypeError("x")
-harness_case = "retry(times=5, exceptions=(ValueError,), delay=1) on f() that raises TypeError"
-try:
-    harness_got = harness_other()
-except TypeError:
-    pass
-else:
-    raise AssertionError(f"{harness_case}: returned {harness_got!r}, want TypeError to propagate")
-assert len(harness_n) == 1 and harness_sleeps == [], \
-    f"{harness_case}: f was called {len(harness_n)} times with time.sleep calls {harness_sleeps}, want 1 call and no sleep (not retried)"
-
-harness_sleeps.clear()
-@retry(times=1, delay=1)
-def harness_once():
-    raise RuntimeError("x")
-harness_case = "retry(times=1, delay=1) on f() that raises RuntimeError"
-try:
-    harness_got = harness_once()
-except RuntimeError:
-    pass
-else:
-    raise AssertionError(f"{harness_case}: returned {harness_got!r}, want RuntimeError re-raised")
-assert harness_sleeps == [], f"{harness_case}: time.sleep calls {harness_sleeps}, want none (no sleep after the last call)"
-
-harness_sleeps.clear(); harness_d = []
-@retry(times=3)
-def harness_defaults():
-    harness_d.append(1); raise RuntimeError("x")
-harness_case = "retry(times=3) (default exceptions, delay and backoff) on f() that raises RuntimeError"
-try:
-    harness_got = harness_defaults()
-except RuntimeError:
-    pass
-else:
-    raise AssertionError(f"{harness_case}: returned {harness_got!r}, want RuntimeError re-raised")
-assert len(harness_d) == 3, f"{harness_case}: f was called {len(harness_d)} times, want 3"
-assert harness_close(harness_sleeps, [1.0, 2.0]), f"{harness_case}: time.sleep calls {harness_sleeps}, want [1.0, 2.0]"
-
-harness_sleeps.clear(); harness_z = []
-@retry(times=3, exceptions=(ValueError,), delay=1)
-def harness_returns_none():
-    harness_z.append(1)
-    if len(harness_z) == 1:
-        raise ValueError("x")
-harness_case = "retry(times=3, exceptions=(ValueError,), delay=1) on f() that raises ValueError once, then returns None"
-try:
-    harness_got = harness_returns_none()
-except Exception as harness_e:
-    raise AssertionError(f"{harness_case}: raised {harness_e!r} after {len(harness_z)} calls, want None after 2 calls") from None
-assert harness_got is None and len(harness_z) == 2 and harness_close(harness_sleeps, [1]), \
-    f"{harness_case}: returned {harness_got!r} after {len(harness_z)} calls with time.sleep calls {harness_sleeps}, want None after 2 calls and [1]"
-
-harness_sleeps.clear(); harness_z = []
-@retry(times=3, delay=1)
-def harness_returns_zero():
-    harness_z.append(1)
-    return 0
-harness_case = "retry(times=3, delay=1) on f() that returns 0"
-try:
-    harness_got = harness_returns_zero()
-except Exception as harness_e:
-    raise AssertionError(f"{harness_case}: raised {harness_e!r} after {len(harness_z)} calls, want 0 after 1 call") from None
-assert harness_got == 0 and len(harness_z) == 1 and harness_sleeps == [], \
-    f"{harness_case}: returned {harness_got!r} after {len(harness_z)} calls with time.sleep calls {harness_sleeps}, want 0 after 1 call and no sleep"
-
-for harness_bad in (0, -1):
+def harness_call(f, *args, **kwargs):
+    """(result, None) if f(*args, **kwargs) returns, (None, exception) if it raises."""
     try:
-        retry(times=harness_bad)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError(f"retry(times={harness_bad}): did not raise, want ValueError")
+        return f(*args, **kwargs), None
+    except Exception as e:
+        return None, e
+
+def harness_outcome(got, e):
+    """What a call did, for failure messages."""
+    return f"raised {e!r}" if e is not None else f"returned {got!r}"
+
+def harness_retries_then_returns():
+    sleeps = harness_sleeps; sleeps.clear(); calls = []
+    @retry(times=5, exceptions=(ValueError,), delay=0.5, backoff=2)
+    def flaky(x, y=0):
+        "doc here"
+        calls.append(1)
+        if len(calls) < 4:
+            raise ValueError("no")
+        return x + y
+    case = "retry(times=5, exceptions=(ValueError,), delay=0.5, backoff=2) on f(x, y=0) that raises ValueError three times, then returns x + y"
+    got, e = harness_call(flaky, 1, y=2)
+    assert e is None and got == 3, f"{case}: f(1, y=2) {harness_outcome(got, e)}, want 3"
+    assert len(calls) == 4, f"{case}: f was called {len(calls)} times, want 4"
+    assert harness_close(sleeps, [0.5, 1.0, 2.0]), f"{case}: time.sleep calls {sleeps}, want [0.5, 1.0, 2.0]"
+    assert flaky.__name__ == "flaky" and flaky.__doc__ == "doc here", \
+        f"decorated function has __name__ {flaky.__name__!r} and __doc__ {flaky.__doc__!r}, want 'flaky' and 'doc here'"
+
+def harness_reraises_last():
+    sleeps = harness_sleeps; sleeps.clear(); errs = []
+    @retry(times=3, exceptions=(KeyError, ValueError), delay=1, backoff=3)
+    def always():
+        e = (KeyError, ValueError)[len(errs) % 2](len(errs)); errs.append(e); raise e
+    case = "retry(times=3, exceptions=(KeyError, ValueError), delay=1, backoff=3) on f() that raises KeyError(0), ValueError(1), KeyError(2), ValueError(3), ... on successive calls"
+    got, e = harness_call(always)
+    assert len(errs) == 3 and e is errs[-1], \
+        f"{case}: {harness_outcome(got, e)} after {len(errs)} calls, want KeyError(2), the exception from the 3rd and last call, re-raised"
+    assert harness_close(sleeps, [1, 3]), f"{case}: time.sleep calls {sleeps}, want [1, 3]"
+    sleeps.clear(); errs.clear()
+    got, e = harness_call(always)
+    assert len(errs) == 3 and e is errs[-1] and harness_close(sleeps, [1, 3]), \
+        f"{case}, calling the decorated f a second time: {harness_outcome(got, e)} after {len(errs)} calls with time.sleep calls {sleeps}, want KeyError(2) re-raised after 3 calls and [1, 3] (each call of the decorated function starts again with the initial delay)"
+
+def harness_other_exception_propagates():
+    sleeps = harness_sleeps; sleeps.clear(); n = []
+    @retry(times=5, exceptions=(ValueError,), delay=1)
+    def other():
+        n.append(1); raise TypeError("x")
+    case = "retry(times=5, exceptions=(ValueError,), delay=1) on f() that raises TypeError"
+    got, e = harness_call(other)
+    assert isinstance(e, TypeError) and len(n) == 1 and sleeps == [], \
+        f"{case}: {harness_outcome(got, e)} after {len(n)} calls with time.sleep calls {sleeps}, want TypeError to propagate after 1 call and no sleep (not retried)"
+
+def harness_single_try():
+    sleeps = harness_sleeps; sleeps.clear()
+    @retry(times=1, delay=1)
+    def once():
+        raise RuntimeError("x")
+    case = "retry(times=1, delay=1) on f() that raises RuntimeError"
+    got, e = harness_call(once)
+    assert isinstance(e, RuntimeError) and sleeps == [], \
+        f"{case}: {harness_outcome(got, e)} with time.sleep calls {sleeps}, want RuntimeError re-raised and no sleep (no sleep after the last call)"
+
+def harness_defaults():
+    sleeps = harness_sleeps; sleeps.clear(); d = []
+    @retry(times=3)
+    def defaults():
+        d.append(1); raise RuntimeError("x")
+    case = "retry(times=3) (default exceptions, delay and backoff) on f() that raises RuntimeError"
+    got, e = harness_call(defaults)
+    assert isinstance(e, RuntimeError) and len(d) == 3 and harness_close(sleeps, [1.0, 2.0]), \
+        f"{case}: {harness_outcome(got, e)} after {len(d)} calls with time.sleep calls {sleeps}, want RuntimeError re-raised after 3 calls and [1.0, 2.0]"
+
+def harness_returns_none():
+    sleeps = harness_sleeps; sleeps.clear(); z = []
+    @retry(times=3, exceptions=(ValueError,), delay=1)
+    def returns_none():
+        z.append(1)
+        if len(z) == 1:
+            raise ValueError("x")
+    case = "retry(times=3, exceptions=(ValueError,), delay=1) on f() that raises ValueError once, then returns None"
+    got, e = harness_call(returns_none)
+    assert e is None and got is None and len(z) == 2 and harness_close(sleeps, [1]), \
+        f"{case}: {harness_outcome(got, e)} after {len(z)} calls with time.sleep calls {sleeps}, want None after 2 calls and [1]"
+
+def harness_returns_zero():
+    sleeps = harness_sleeps; sleeps.clear(); z = []
+    @retry(times=3, delay=1)
+    def returns_zero():
+        z.append(1)
+        return 0
+    case = "retry(times=3, delay=1) on f() that returns 0"
+    got, e = harness_call(returns_zero)
+    assert e is None and got == 0 and len(z) == 1 and sleeps == [], \
+        f"{case}: {harness_outcome(got, e)} after {len(z)} calls with time.sleep calls {sleeps}, want 0 after 1 call and no sleep"
+
+def harness_rejects_bad_times():
+    for bad in (0, -1):
+        got, e = harness_call(retry, times=bad)
+        assert isinstance(e, ValueError), f"retry(times={bad}): {harness_outcome(got, e)}, want ValueError"
+
+harness_retries_then_returns()
+harness_reraises_last()
+harness_other_exception_propagates()
+harness_single_try()
+harness_defaults()
+harness_returns_none()
+harness_returns_zero()
+harness_rejects_bad_times()
 print("harness: all checks passed")
