@@ -2799,6 +2799,7 @@ def add_task_scores(g, task, task_rows):
     g["pt"] += row_mean(task_rows, "prompt_tokens")
     g["ct"] += row_mean(task_rows, "completion_tokens")
     g["s"] += row_mean(task_rows, "seconds")
+    g["ps"] += sum(r.get("seconds") or 0 for r in task_rows if r["passed"]) / n
     lang = task_rows[0]["lang"]
     g["per_task"][task] = {"lang": lang, "trials": n, "passed": passed, "passed_on_first": passed_first}
     g["load"] = max(g["load"], *(r.get("load_seconds") or 0.0 for r in task_rows))
@@ -2850,7 +2851,9 @@ def summarize(rows):
     reported them (otherwise None: a partial count would be on another scale than completion tokens).
     Rows of failed requests that a later run replaced are left out (scored_trials); "retried" counts them.
     Seconds per pass ("spp") is reply time divided by passes, both per round, so the time of failed trials counts
-    and passing more tasks lowers it; None without passes.
+    and passing more tasks lowers it; None without passes. Seconds per passing trial ("pps") divides only the time
+    of passed trials (per round, "ps") by the passes, so failed trials (timeouts, replies cut off at the token
+    limit) don't count; None without passes.
     Returns (groups, dropped row count)."""
     tasks_by_group, dropped = newest_rows(rows)
     groups = []
@@ -2869,6 +2872,7 @@ def summarize(rows):
             "pt": 0.0,
             "ct": 0.0,
             "s": 0.0,
+            "ps": 0.0,
             "load": 0.0,
             "langs": defaultdict(lambda: [0.0, 0]),
             "trials": [],
@@ -2882,6 +2886,7 @@ def summarize(rows):
         for task, task_rows in tasks.items():
             add_task_scores(g, task, task_rows)
         g["spp"] = g["s"] / g["pass"] if g["pass"] else None
+        g["pps"] = g["ps"] / g["pass"] if g["pass"] else None
         groups.append(g)
     return groups, dropped
 
@@ -2980,6 +2985,7 @@ def summary_row(g, layout):
     if layout["reasoning"]:
         cells.append("-" if g["rt"] is None else f"{g['rt']:.0f}")
     cells += [f"{g['s']:.1f}", "-" if g["spp"] is None else f"{g['spp']:.1f}"]
+    cells.append("-" if g["pps"] is None else f"{g['pps']:.1f}")
     cells += ["-" if g["tps"] is None else f"{g['tps']:.1f}", f"{g['load']:.1f}"]
     return cells
 
@@ -2992,7 +2998,7 @@ def summary_cells(groups, layout):
         + (["rounds"] if layout["repeated"] else [])
         + ["pass@1", "passed", *map(display_label, layout["langs"]), "prompt_tok", "compl_tok"]
         + (["reason_tok"] if layout["reasoning"] else [])
-        + ["sec", "s/pass", "tok/s", "load"]
+        + ["sec", "s/pass", "pass_sec", "tok/s", "load"]
     )
     return header, [summary_row(g, layout) for g in groups], len(text)
 
@@ -3028,6 +3034,7 @@ def summary_records(groups, layout):
             "reasoning_tokens": num(g["rt"], 1),
             "seconds": num(g["s"], 2),
             "seconds_per_pass": num(g["spp"], 2),
+            "pass_seconds": num(g["pps"], 2),
             "tok_per_s": num(g["tps"], 1),
             "load_seconds": num(g["load"], 2),
         }

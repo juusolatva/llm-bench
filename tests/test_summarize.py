@@ -173,6 +173,21 @@ def test_summarize_seconds_per_pass_counts_failed_trials():
     assert {g["model"]: g["spp"] for g in groups} == {"m": pytest.approx(40.0 / 1.5), "n": None}
 
 
+def test_summarize_seconds_per_passing_trial_leaves_out_failed_trials():
+    # Passed trials' time per round over passes per round: a timeout or a reply cut off at the token limit
+    # doesn't count, and a task passed in every round weighs more than one passed in some.
+    rows = [
+        row("py_a", 1, seconds=10.0),
+        row("py_a", 0, seconds=60.0, finish_reason="timeout"),
+        row("py_b", 2, seconds=20.0),
+        row("py_b", 1, seconds=30.0),
+        row("py_c", 0, seconds=90.0, finish_reason="length"),
+        row("py_c", 0, seconds=90.0, finish_reason="length"),
+    ]
+    groups = llm_bench.summarize(rows + [row("py_a", 0, model="n", seconds=60.0)])[0]
+    assert {g["model"]: g["pps"] for g in groups} == {"m": pytest.approx((10 / 2 + 50 / 2) / 1.5), "n": None}
+
+
 def test_summarize_per_task_counts():
     rows = [row("py_a", 1), row("py_a", 2), row("py_a", 0), row("go_b", 0, lang="go")]
     (g,) = llm_bench.summarize(rows)[0]
