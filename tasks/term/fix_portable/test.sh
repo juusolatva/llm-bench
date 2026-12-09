@@ -2,6 +2,8 @@ set -u
 export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# shown FILE: the first 2000 bytes of FILE shell-quoted, so control characters (CR, ESC) are visible.
+shown() { printf '%q' "$(head -c 2000 "$1")"; }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 # Interpreters other than Bash and awk are replaced by stubs that come first on PATH: running one fails the
@@ -57,7 +59,7 @@ put "logs/it's \"old\".log.8" 'old\n'
 put logs/app.log.3 'recent\n'
 put logs/app.log.4 '7.5 days old\n'
 put logs/app.log.5 '6.5 days old\n'
-put logs/app.log.bak 'old\n'
+put logs/app.log.bak "$(for i in 1 2 3 4 5 6 7 8 9 10; do printf 'old backup, not a log\\n'; done)"
 put logs/app.log.1.gz 'old\n'
 put notes.txt 'password=keep\n'
 old=$(date -d '30 days ago' +%F)
@@ -81,10 +83,10 @@ want_out="$(wc -c < "$T/want/logs/web server's.log") logs/web server's.log"
 bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
 rc=$?
 ran_interpreter "$case1"
-[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(head -c 2000 "$T/err"))"
-[ ! -s "$T/err" ] || fail "$case1 -- printed to stderr: $(head -c 2000 "$T/err")"
+[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
+[ ! -s "$T/err" ] || fail "$case1 -- printed to stderr: $(shown "$T/err")"
 printf '%s\n' "$want_out" > "$T/want_out"
-cmp -s "$T/want_out" "$T/out" || fail "$case1 -- printed $(printf '%q' "$(head -c 2000 "$T/out")"), want $(printf '%q' "$want_out")"
+cmp -s "$T/want_out" "$T/out" || fail "$case1 -- printed $(shown "$T/out"), want $(printf '%q' "$want_out")"
 cd "$T" || exit 1
 diff -r want work >&2 || fail "$case1 -- wrong files afterwards (diff above: < want, > got; 'Only in' lines name files that should or shouldn't exist)"
 echo 'harness: all checks passed'

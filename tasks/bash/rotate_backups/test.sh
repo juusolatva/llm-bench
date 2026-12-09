@@ -57,6 +57,16 @@ listing > want
 cmp -s got want || { diff want got >&2; fail "bash solution.sh d 10 with $files: wrong files left in d, want nothing deleted (diff above: < want, > got)"; }
 [ ! -s out ] || fail "bash solution.sh d 10 with $files: printed $(cat out), want no output (nothing deleted)"
 
+# A valid DIR without any .bak file directly in it is not a usage error: exit status 0, no output, nothing deleted.
+nobak="DIR 'no bak' containing 'x.bak.txt', 'xbak', 'with space.txt' and a directory 'y.bak' (which holds 'z.bak')"
+rm -rf 'no bak'; mkdir -p 'no bak/y.bak'
+touch 'no bak/x.bak.txt' 'no bak/xbak' 'no bak/with space.txt' 'no bak/y.bak/z.bak'
+(cd 'no bak' && find . | sort) > want
+bash "$SOL" 'no bak' 2 > out 2> err < /dev/null || fail "bash solution.sh 'no bak' 2 with $nobak: exit status $?, want 0 (stderr: $(head -c 2000 err))"
+[ ! -s out ] || fail "bash solution.sh 'no bak' 2 with $nobak: printed $(head -c 2000 out), want no output (nothing deleted)"
+(cd 'no bak' && find . | sort) > got
+cmp -s got want || { diff want got >&2; fail "bash solution.sh 'no bak' 2 with $nobak: entries of 'no bak' changed, want nothing deleted (diff above: < want, > got)"; }
+
 setup
 # usage_error ARG...: the solution must reject these arguments with exit status 1 and a message on stderr.
 usage_error() {

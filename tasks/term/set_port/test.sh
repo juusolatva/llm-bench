@@ -2,6 +2,8 @@ set -u
 export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# shown FILE: the first 2000 bytes of FILE shell-quoted, so control characters (CR, ESC) are visible.
+shown() { printf '%q' "$(head -c 2000 "$1")"; }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 # Interpreters other than Bash and awk are replaced by stubs that come first on PATH: running one fails the
@@ -30,11 +32,16 @@ W="$T/work"
 mkdir "$W" && cd "$W" || exit 1
 # put PATH CONTENT: create a file (and its directories); CONTENT is a printf %b string.
 put() { mkdir -p -- "$(dirname -- "$1")" && printf '%b' "$2" > "$1"; }
-# The files under the current directory, one per line as "PATH: CONTENTS" (contents shell-quoted).
+# The entries under the current directory, one per line: "PATH: CONTENTS" for files (contents shell-quoted),
+# "PATH/" for directories.
 describe() {
-    find . -type f | sort | while IFS= read -r f; do
-        c=$(cat -- "$f"; printf x)
-        printf '\n  %s: %q' "$f" "${c%x}"
+    find . -mindepth 1 | sort | while IFS= read -r f; do
+        if [ -d "$f" ]; then
+            printf '\n  %s/' "$f"
+        else
+            c=$(cat -- "$f"; printf x)
+            printf '\n  %s: %q' "$f" "${c%x}"
+        fi
     done
 }
 
@@ -61,14 +68,14 @@ cp -a "$W" "$T/want" || exit 1
     put etc/a/b/c/deep.conf 'x = 1\nport = 9090\n'
     put etc/old.conf/real.conf 'port = 9090\n'
 ) || exit 1
-case1="bash solution.sh in a directory with these files (PATH: CONTENTS):$before
+case1="bash solution.sh in a directory with these entries (PATH: CONTENTS for files, PATH/ for directories):$before
 "
 bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
 rc=$?
 ran_interpreter "$case1"
-[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(head -c 2000 "$T/err"))"
-[ ! -s "$T/out" ] || fail "$case1 -- printed $(printf '%q' "$(head -c 2000 "$T/out")"), want no output"
-[ ! -s "$T/err" ] || fail "$case1 -- printed $(printf '%q' "$(head -c 2000 "$T/err")") on stderr, want no output"
+[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
+[ ! -s "$T/out" ] || fail "$case1 -- printed $(shown "$T/out"), want no output"
+[ ! -s "$T/err" ] || fail "$case1 -- printed $(shown "$T/err") on stderr, want no output"
 cd "$T" || exit 1
 diff -r want work >&2 || fail "$case1 -- wrong files afterwards (diff above: < want, > got; 'Only in' lines name files that should or shouldn't exist)"
 echo 'harness: all checks passed'

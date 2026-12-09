@@ -10,7 +10,7 @@ check() {
         printf '===== input file "%s":\n' "$1" >&2; cat "$T/$1" >&2; printf '===== end of input\n' >&2
         [ "$rc" -eq 0 ] || fail "bash solution.sh '$1': exit status $rc, want 0 (stderr: $(cat "$T/err"))"
         diff "$T/want" "$T/out" >&2
-        fail "bash solution.sh '$1': wrong output (diff above: < want, > got)"
+        fail "bash solution.sh '$1': wrong output (diff above: < want, > got; stderr: $(head -c 2000 "$T/err"))"
     fi
 }
 T=$(mktemp -d) || exit 1

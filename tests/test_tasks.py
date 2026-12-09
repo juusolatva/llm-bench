@@ -1,5 +1,6 @@
 """Task loading and the built-in task set's consistency (harness conventions, assembly rules)."""
 
+import ast
 import os
 import re
 from collections import Counter
@@ -67,6 +68,50 @@ def test_builtin_harnesses_print_the_final_line(task):
     if task["lang"] == "cpp":
         # The solution header comes first, so one that relies on the harness's includes doesn't compile.
         assert test.startswith('#include "solution.hpp"\n')
+
+
+class _ModuleScopeNames(ast.NodeVisitor):
+    """The names a Python module binds at module scope (function, lambda and comprehension scopes are skipped)."""
+
+    def __init__(self):
+        self.names = set()
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Store):
+            self.names.add(node.id)
+
+    def visit_ExceptHandler(self, node):
+        if node.name:
+            self.names.add(node.name)
+        self.generic_visit(node)
+
+    def _definition(self, node):
+        self.names.add(node.name)
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _definition
+
+    def visit_Lambda(self, node):
+        pass
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_Lambda
+
+
+@pytest.mark.parametrize("task", [t for t in BUILTIN_TASKS if t["lang"] == "python"], ids=lambda t: t["name"])
+def test_python_harness_globals_are_prefixed(task):
+    """Module-scope names carry the harness_ prefix (AGENTS.md); imports and dunder names are exempt."""
+    visitor = _ModuleScopeNames()
+    visitor.visit(ast.parse(task["test"]))
+    unprefixed = {n for n in visitor.names if not n.startswith("harness_") and not n.startswith("__")}
+    assert not unprefixed, f"unprefixed harness names: {sorted(unprefixed)}"
+
+
+@pytest.mark.parametrize("task", BUILTIN_TASKS, ids=[t["name"] for t in BUILTIN_TASKS])
+def test_builtin_prompts_name_the_target(task):
+    """The prompt names the solution file, or for Go the package (fix_count_lengths shows it in its code)."""
+    target = "package solution" if task["lang"] == "go" else llm_bench.LANGS[task["lang"]]["sol"]
+    assert target in task["prompt"]
 
 
 def test_load_tasks_layout_and_order(tmp_path):

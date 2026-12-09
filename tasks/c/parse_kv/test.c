@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <sanitizer/common_interface_defs.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +76,10 @@ static void harness_t(const char *line, size_t ks, size_t vs, int want, const ch
 }
 int main(void) {
     __sanitizer_set_death_callback(harness_on_death);
+    /* libubsan keeps its own death callback (for UBSan reports): set it too. */
+    void *harness_ub = dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD);
+    void (*harness_set)(void (*)(void)) = harness_ub ? (void (*)(void (*)(void)))dlsym(harness_ub, "__sanitizer_set_death_callback") : NULL;
+    if (harness_set) harness_set(harness_on_death);
     harness_t("name = Bob\n", 32, 32, 1, "name", "Bob");
     harness_t("  path=/usr/local/bin  ", 32, 32, 1, "path", "/usr/local/bin");
     harness_t("greeting = hello world \r\n", 32, 32, 1, "greeting", "hello world");

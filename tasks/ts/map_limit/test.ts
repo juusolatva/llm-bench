@@ -22,9 +22,10 @@ function harness_deferred<R>(): harness_Deferred<R> {
   return { promise, resolve, reject };
 }
 
-/** Lets every pending promise reaction run. */
-function harness_flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+/** Lets every pending promise reaction run, and a continuation the solution schedules with setTimeout(..., 0). */
+async function harness_flush(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /** Records the calls of fn; each call returns a promise the scenario settles by hand. */
@@ -98,14 +99,25 @@ class harness_Scenario<T, R> {
     return "still pending";
   }
 
+  /** The call for index, or a failure naming what the solution has started so far. */
+  started(index: number, action: string): harness_Deferred<R> {
+    const call = this.rec.calls[index];
+    if (call === undefined) {
+      throw new Error(
+        `${this.where()}, fn was called for the indexes ${JSON.stringify(this.rec.started)}, expected it to have been called for index ${index} before it is ${action}`,
+      );
+    }
+    return call;
+  }
+
   async resolve(index: number, value: R): Promise<void> {
-    this.rec.calls[index].resolve(value);
+    this.started(index, "resolved").resolve(value);
     this.steps.push(`call ${index} resolved with ${JSON.stringify(value)}`);
     await harness_flush();
   }
 
   async reject(index: number, error: unknown): Promise<void> {
-    this.rec.calls[index].reject(error);
+    this.started(index, "rejected").reject(error);
     this.steps.push(`call ${index} rejected with ${harness_describe(error)}`);
     await harness_flush();
   }

@@ -2,6 +2,8 @@ set -u
 export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# shown FILE: the first 2000 bytes of FILE shell-quoted, so control characters (CR, ESC) are visible.
+shown() { printf '%q' "$(head -c 2000 "$1")"; }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 # Interpreters other than Bash and awk are replaced by stubs that come first on PATH: running one fails the
@@ -72,7 +74,7 @@ case1="bash solution.sh in a directory with these entries (PATH: CONTENTS; b/sam
 bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
 rc=$?
 ran_interpreter "$case1"
-[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(head -c 2000 "$T/err"))"
+[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
 printf '%s\n' 'only in a: -flag.txt' 'differ: .env' 'only in b: .hidden/cfg' 'differ: changed.txt' 'differ: eol.txt' \
     "only in b: it's new.txt" 'only in a: old dir/sub/y.txt' 'only in a: old dir/x.txt' 'only in a: only a.txt' \
     'only in a: src/lib.c' 'only in b: src/lib.h' 'differ: src/util.c' > "$T/want"
@@ -92,6 +94,6 @@ case2="bash solution.sh in a directory with these entries (PATH: CONTENTS; b/sam
 bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
 rc=$?
 ran_interpreter "$case2"
-[ "$rc" -eq 0 ] || fail "$case2 -- exit status $rc, want 0 (stderr: $(head -c 2000 "$T/err"))"
-[ ! -s "$T/out" ] || fail "$case2 -- printed $(printf '%q' "$(head -c 2000 "$T/out")"), want no output (no differences)"
+[ "$rc" -eq 0 ] || fail "$case2 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
+[ ! -s "$T/out" ] || fail "$case2 -- printed $(shown "$T/out"), want no output (no differences)"
 echo 'harness: all checks passed'

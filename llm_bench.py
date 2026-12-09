@@ -337,7 +337,8 @@ LANGS = {
         "tags": ("bash", "sh", "shell"),
         "cmds": [["bash", SH_HARNESS]],
         "final_line": HARNESS_FINAL_LINE,
-        "tools": ("awk", "grep", "find", "diff", "cmp"),  # used by the harnesses and reference solutions
+        # used by the harnesses and reference solutions
+        "tools": ("awk", "grep", "find", "sort", "touch", "diff", "cmp"),
     },
     # Terminal tasks: commands with everyday tools (grep, sed, awk, find, sort, ...) run in a prepared directory.
     "term": {
@@ -347,7 +348,7 @@ LANGS = {
         "tags": ("bash", "sh", "shell"),
         "cmds": [["bash", SH_HARNESS]],
         "final_line": HARNESS_FINAL_LINE,
-        "tools": ("gawk", "grep", "sed", "find", "xargs", "sort", "comm", "diff", "cmp"),
+        "tools": ("gawk", "grep", "sed", "find", "xargs", "sort", "comm", "diff", "cmp", "stat"),
     },
 }
 
