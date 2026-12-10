@@ -11,3 +11,5 @@ It returns an HTTP handler for a small in-memory key-value store:
 - Any other method on `/kv/{key}` responds 405 Method Not Allowed.
 - key is the non-empty path segment after `/kv/` (no further `/`). Every other path responds 404.
 - Every NewHandler() call has its own empty store. The handler is called concurrently from many goroutines.
+
+The module's `go.mod` says `go 1.22`, which also sets the standard-library API level: use no language feature or standard-library API added after Go 1.22 (for example no range-over-func iterators, `slices.Sorted`, `maps.Keys` or `sync.WaitGroup.Go`).

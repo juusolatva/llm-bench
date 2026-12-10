@@ -68,7 +68,7 @@ func TestLongLine(t *testing.T) {
 
 func TestHugeLines(t *testing.T) {
 	// Lines far above 64 KiB: a 2100000-byte line of short words, then a 100000-byte word on a line of its own.
-	// The prompt sets no upper limit on line length.
+	// The prompt says lines and words can be of any length.
 	long := strings.Repeat("ab ", 700000)
 	huge := strings.Repeat("x", 100000)
 	got, err := WordFreq(strings.NewReader(long + "\n" + huge + "\n"))
