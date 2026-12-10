@@ -305,6 +305,12 @@ static int harness_sa_body(const void *ctx) {
     return ok;
 }
 
+/* The time limit in seconds for a case of n bytes. A large case spends about 0.3 s in the harness's own passes over
+   a (fill, copy, expected sum, compare), so it gets more time: a loaded host mustn't fail a correct solution. */
+static int harness_sa_limit(size_t n) {
+    return n == HARNESS_LARGE_N ? 10 : 2;
+}
+
 static void harness_sa(const unsigned char *src, size_t n, int where, unsigned threshold, uint64_t junk) {
     harness_sa_case c = {src, n, where, junk | threshold};
     char bytes[200], rdx[80] = "";
@@ -321,7 +327,7 @@ static void harness_sa(const unsigned char *src, size_t n, int where, unsigned t
     snprintf(harness_want, sizeof harness_want, "%" PRIu64,
              src ? harness_sa_expected(src, n, threshold)
                  : where < HARNESS_NULL ? (threshold < 0x80 ? 6450872830u : threshold < 0xff ? 4294967550u : 0) : 0);
-    harness_run(harness_sa_body, &c, 2, NULL);
+    harness_run(harness_sa_body, &c, harness_sa_limit(n), NULL);
 }
 
 int main(void) {
