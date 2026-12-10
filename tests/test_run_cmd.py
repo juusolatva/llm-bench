@@ -336,5 +336,6 @@ def test_skip_hint_selects_every_other_language():
     options = llm_bench.skip_hint("go").split(" --task ")
     want = {f"'{spec['prefix']}_*'" for lang, spec in llm_bench.LANGS.items() if lang != "go"}
     assert options[0].startswith("--task ")
-    assert {options[0].removeprefix("--task "), *options[1:]} == want
+    got = {options[0].removeprefix("--task "), *options[1:]}
+    assert got == want
     assert len(options) == len(want)
