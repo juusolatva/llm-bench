@@ -1,4 +1,4 @@
-This Go function sometimes crashes and sometimes returns wrong counts. Fix it and reply with the complete fixed file.
+This Go function sometimes crashes and sometimes returns wrong counts. Fix it and reply with the complete fixed file (standard library only, no main, no tests).
 
 ```go
 package solution

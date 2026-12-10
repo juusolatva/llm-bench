@@ -2,10 +2,13 @@ set -u
 export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-# check NAME: run the solution on the log $T/NAME and compare its output with $T/want.
+# check NAME [any-exit]: run the solution on the log $T/NAME and compare its output with $T/want. The exit status
+# must be 0 unless the second argument is "any-exit". The prompt states no exit status; the empty log accepts any
+# status (e.g. from grep finding no line).
 check() {
     bash "$SOL" "$T/$1" > "$T/out" 2> "$T/err" < /dev/null
     local rc=$?
+    [ "${2-}" = any-exit ] && rc=0
     if [ "$rc" -ne 0 ] || ! cmp -s "$T/out" "$T/want"; then
         printf '===== input file "%s":\n' "$1" >&2; cat "$T/$1" >&2; printf '===== end of input\n' >&2
         [ "$rc" -eq 0 ] || fail "bash solution.sh '$1': exit status $rc, want 0 (stderr: $(cat "$T/err"))"
@@ -38,5 +41,5 @@ check "no sizes"
 
 : > "$T/empty log"
 printf '%s\n' 'total_bytes 0' > "$T/want"
-check "empty log"
+check "empty log" any-exit
 echo 'harness: all checks passed'

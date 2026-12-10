@@ -276,12 +276,13 @@ def go_cache():
     except SystemExit as exc:
         pytest.skip(str(exc))
     with tempfile.TemporaryDirectory(prefix="llm-bench-test-go-") as d:
-        llm_bench.prepare_go_cache(d)
-        if llm_bench.GO_CACHE is None:
-            pytest.fail(
-                "warming the Go build cache failed (see the warning above); without it Go tasks "
-                "compile the standard library each time and hit the time limit"
-            )
+        # prepare_go_cache exits when the cache can't be used. A SystemExit escaping a session fixture breaks
+        # pytest's fixture teardown, so later Go tests would fail with an internal AssertionError instead of this
+        # message; pytest.fail reports it for every test that uses the fixture.
+        try:
+            llm_bench.prepare_go_cache(d)
+        except SystemExit as exc:
+            pytest.fail(str(exc))
         yield
         llm_bench.GO_CACHE = None
 

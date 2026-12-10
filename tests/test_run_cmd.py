@@ -274,11 +274,12 @@ def test_check_sandbox_exits_when_the_sandbox_fails(monkeypatch):
 
 
 def go_cache_run_cmd(results, cache_writes=False):
-    """A run_cmd stub for prepare_go_cache: answers the warm-up and the probe from `results` in order."""
+    """A run_cmd stub for prepare_go_cache: answers the warm-up and the probe from `results` in order, and records
+    each call's command and writable cache."""
     calls = []
 
     def run_cmd(cmd, cwd, timeout=None, go_cache_rw=None):
-        calls.append(go_cache_rw)
+        calls.append((cmd, go_cache_rw))
         if go_cache_rw is None and cache_writes:  # an overlay that doesn't work: the write reaches the cache
             (cwd.parent / "cache" / "llm-bench-probe").touch()
         return results[len(calls) - 1]
@@ -286,26 +287,55 @@ def go_cache_run_cmd(results, cache_writes=False):
     return run_cmd, calls
 
 
+def test_prepare_go_cache(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(llm_bench, "GO_CACHE", None)
+    run_cmd, calls = go_cache_run_cmd([llm_bench.CmdResult(0, "", False)] * 2)
+    monkeypatch.setattr(llm_bench, "run_cmd", run_cmd)
+    llm_bench.prepare_go_cache(tmp_path)
+    (warm, warm_rw), (probe, probe_rw) = calls
+    assert (warm_rw, probe_rw) == (tmp_path / "cache", None)  # only the warm-up gets the writable cache
+    go_test = llm_bench.shlex.join(llm_bench.LANGS["go"]["cmds"][-1])
+    assert warm[-1] == f"go build -race std\n{go_test}"
+    # The probe writes through the mount that attempts see and runs a Go test there; the write must not reach the
+    # cache directory, which go_cache_run_cmd simulates for a broken overlay.
+    assert probe[-1] == f"touch {llm_bench.GO_CACHE_MOUNT}/llm-bench-probe\n{go_test}"
+    assert tmp_path / "cache" == llm_bench.GO_CACHE
+    assert "build cache ready" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
-    ("results", "cache_writes", "ready", "message"),
+    ("results", "cache_writes", "message"),
     [
-        ([llm_bench.CmdResult(0, "", False)] * 2, False, True, "build cache ready"),
-        ([llm_bench.CmdResult(1, "no space", False)], False, False, "warming the build cache failed"),
+        ([llm_bench.CmdResult(1, "no space", False)], False, "warming the build cache failed:\nno space"),
         (
             [llm_bench.CmdResult(0, "", False), llm_bench.CmdResult(1, "no overlay", False)],
             False,
-            False,
-            "can't be mounted as a private overlay",
+            "the warmed build cache can't be mounted as a private overlay (needs bubblewrap 0.11+ and overlayfs in "
+            "user namespaces):\nno overlay",
         ),
-        ([llm_bench.CmdResult(0, "", False)] * 2, True, False, "can't be mounted as a private overlay"),
+        ([llm_bench.CmdResult(0, "", False)] * 2, True, "the warmed build cache can't be mounted as a private overlay"),
     ],
 )
-def test_prepare_go_cache(monkeypatch, tmp_path, capsys, results, cache_writes, ready, message):
+def test_prepare_go_cache_exits_without_a_usable_cache(monkeypatch, tmp_path, results, cache_writes, message):
+    """Without the cache, Go attempts compile the race-instrumented standard library and can hit the time limit
+    with a correct solution, so the run stops before the first trial and says how to skip the Go tasks."""
     monkeypatch.setattr(llm_bench, "GO_CACHE", None)
     run_cmd, calls = go_cache_run_cmd(results, cache_writes)
     monkeypatch.setattr(llm_bench, "run_cmd", run_cmd)
-    llm_bench.prepare_go_cache(tmp_path)
-    assert calls[0] == tmp_path / "cache"  # only the warm-up gets the writable cache
-    assert all(c is None for c in calls[1:])
-    assert (tmp_path / "cache" if ready else None) == llm_bench.GO_CACHE
-    assert message in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        llm_bench.prepare_go_cache(tmp_path)
+    error = str(exc.value)
+    assert error.startswith(f"go: {message}")
+    assert f"most of the {llm_bench.CMD_TIMEOUT_S} s limit" in error
+    assert error.endswith(f"skip the Go tasks with {llm_bench.skip_hint('go')}")
+    assert calls[0][1] == tmp_path / "cache"
+    assert llm_bench.GO_CACHE is None
+
+
+def test_skip_hint_selects_every_other_language():
+    options = llm_bench.skip_hint("go").split(" --task ")
+    want = {f"'{spec['prefix']}_*'" for lang, spec in llm_bench.LANGS.items() if lang != "go"}
+    assert options[0].startswith("--task ")
+    got = {options[0].removeprefix("--task "), *options[1:]}
+    assert got == want
+    assert len(options) == len(want)

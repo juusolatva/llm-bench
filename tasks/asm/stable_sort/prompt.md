@@ -10,6 +10,7 @@ It sorts `a[0..n-1]` in place in the order defined by `less`, so that afterwards
 - The sort is stable: elements where neither `less(x, y)` nor `less(y, x)` is true keep their original relative order.
 - `less` is a strict weak ordering. It returns an `int`: nonzero if `x` must come before `y`, otherwise 0. Only the low 32 bits of `%rax` are defined when it returns.
 - `less` follows the System V AMD64 ABI, so it may change every caller-saved register, the flags and the memory below `%rsp`.
+- The direction flag must be clear at every call to `less`, not only when `stable_sort` returns.
 - Every call to `less` passes two of the input elements (as values).
 - `tmp` points to `n` elements of scratch space; its contents afterwards don't matter.
 - It calls `less` at most `n * ceil(log2(n))` times (so not at all for `n` <= 1) and runs in O(n log n) time.
