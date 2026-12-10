@@ -326,7 +326,7 @@ def fake_go_version(monkeypatch, answer):
 
 
 @pytest.mark.parametrize(
-    "answer", ["go1.22.0\n", "go1.22\n", "go1.27.4-X:nodwarf5\n", "devel go1.28-abcdef Mon Jan 1 00:00:00 2027 +0000\n"]
+    "answer", ["go1.23.0\n", "go1.23\n", "go1.27.4-X:nodwarf5\n", "devel go1.28-abcdef Mon Jan 1 00:00:00 2027 +0000\n"]
 )
 def test_check_toolchains_accepts_go_from_the_minimum_version(monkeypatch, answer):
     """The version check asks the sandbox's go with GOTOOLCHAIN=local, as the sandbox runs it, so it never
@@ -339,7 +339,7 @@ def test_check_toolchains_accepts_go_from_the_minimum_version(monkeypatch, answe
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
-        ("go1.21.13\n", r"/usr/bin/go is go1\.21\.13, older than Go 1\.22"),
+        ("go1.22.12\n", r"/usr/bin/go is go1\.22\.12, older than Go 1\.23"),
         ("\n", "cannot ask go for its version: unrecognized version ''"),
         (llm_bench.subprocess.CalledProcessError(1, ["go"]), "cannot ask go for its version"),
         (llm_bench.subprocess.TimeoutExpired(["go"], 10), "cannot ask go for its version"),
@@ -347,14 +347,14 @@ def test_check_toolchains_accepts_go_from_the_minimum_version(monkeypatch, answe
     ],
 )
 def test_check_toolchains_rejects_old_go(monkeypatch, answer, message):
-    """An older go can't build the Go tasks' module (go.mod's go line); the run stops with the --task flags that skip
-    the Go tasks."""
+    """With an older go every Go attempt would fail (its vet has no stdversion check), so the run stops with the
+    --task flags that skip the Go tasks."""
     fake_go_version(monkeypatch, answer)
     with pytest.raises(SystemExit) as exc:
         llm_bench.check_toolchains([{"lang": "python"}, {"lang": "go"}])
     text = str(exc.value)
     assert re.search(message, text)
-    assert f"the Go tasks need Go {llm_bench.GO_VERSION} or later" in text
+    assert "the Go tasks need Go 1.23 or later" in text
     others = [spec["prefix"] for lang, spec in llm_bench.LANGS.items() if lang != "go"]
     assert text.endswith("skip them with " + " ".join(f"--task '{p}_*'" for p in others))
 
@@ -362,3 +362,14 @@ def test_check_toolchains_rejects_old_go(monkeypatch, answer, message):
 def test_check_toolchains_asks_go_only_for_go_tasks(monkeypatch):
     fake_go_version(monkeypatch, AssertionError("must not run go"))
     llm_bench.check_toolchains([{"lang": "c"}, {"lang": "bash"}])
+
+
+def test_go_vet_checks_the_standard_library_version():
+    """go test runs the same vet checks with every supported go, including stdversion, which rejects
+    standard-library APIs newer than go.mod's version; the default set has it only from Go 1.27."""
+    cmd = llm_bench.LANGS["go"]["cmds"][-1]
+    assert cmd[:2] == ["go", "test"]
+    vet = [arg.removeprefix("-vet=") for arg in cmd if arg.startswith("-vet=")]
+    assert len(vet) == 1
+    assert "stdversion" in vet[0].split(",")
+    assert llm_bench.GO_MIN >= (1, 23)  # the first go whose vet has stdversion

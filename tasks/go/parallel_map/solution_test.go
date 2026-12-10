@@ -90,8 +90,8 @@ func TestOrderAndConcurrency(t *testing.T) {
 
 // harnessFirstClaim runs ParallelMap(inputs 0..9, workers 2) with the calls for input 0 and for inputs 2-9 running
 // until released and the call for input 1 returning at once. It returns the input of the first call to start after
-// input 1's returned (the first for inputs 2-9), or -1 if none started within 2 s.
-func harnessFirstClaim() int {
+// input 1's returned (the first for inputs 2-9) and of the next one to start within 50 ms after it, -1 for none.
+func harnessFirstClaim() (first, next int) {
 	release := make(chan struct{})
 	started := make(chan int, 10) // inputs >= 2 in the order their calls started
 	done := make(chan struct{})
@@ -111,28 +111,40 @@ func harnessFirstClaim() int {
 			return x, nil
 		})
 	}()
-	first := -1
-	select {
-	case first = <-started:
-	case <-time.After(2 * time.Second):
+	first, next = harnessReceive(started, 2*time.Second), -1
+	if first != -1 {
+		next = harnessReceive(started, 50*time.Millisecond)
 	}
 	close(release)
 	<-done
-	return first
+	return first, next
+}
+
+// harnessReceive returns the next value from c, or -1 if none arrives within d.
+func harnessReceive(c <-chan int, d time.Duration) int {
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(d):
+		return -1
+	}
 }
 
 func TestClaimOrder(t *testing.T) {
 	const cs = "ParallelMap(inputs 0..9, workers 2) with the calls for input 0 and for inputs 2-9 running until released and the call for input 1 returning at once"
 	// Inputs 0 and 1 claim the two workers. Input 1's call frees its worker at once, and input 2 is then the
-	// earliest input waiting for one, so the next call to start must be input 2's. Repeated, because a solution that
-	// doesn't keep the order picks a waiting input at random and is sometimes right.
+	// earliest input waiting for one, so the next call to start must be input 2's; no other call may start while
+	// inputs 0 and 2 hold both workers. Repeated, because a solution that doesn't keep the order picks a waiting
+	// input at random and is sometimes right.
 	for round := 0; round < 30; round++ {
-		switch first := harnessFirstClaim(); first {
-		case 2:
-		case -1:
+		first, next := harnessFirstClaim()
+		switch {
+		case first == -1:
 			t.Fatalf("%s: no call for inputs 2-9 started within 2 s, although input 1's call returned at once and freed a worker", cs)
-		default:
+		case first != 2:
 			t.Fatalf("%s: the first call for inputs 2-9 to start was for input %d, want input 2 (inputs claim workers in order, so once input 1's call has returned, input 2 is the earliest input waiting for a worker)", cs, first)
+		case next != -1:
+			t.Fatalf("%s: the call for input %d started while the calls for inputs 0 and 2 were still running, want at most 2 calls at the same time", cs, next)
 		}
 	}
 }

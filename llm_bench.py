@@ -111,11 +111,14 @@ TS_PACKAGE = None
 NODE_MIN = (22, 0)  # oldest supported Node (major, minor)
 TS_MIN = (5, 5)  # oldest TypeScript that accepts "target": "es2023"
 TS_MAX_MAJOR = 6  # TypeScript 7 runs a native compiler from separate platform packages the sandbox doesn't mount
-# The Go tasks' language version: go.mod's go line, which also sets the standard-library API level, and the oldest
-# go that can build them (the sandbox sets GOTOOLCHAIN=local). The Go prompts state it. go_kv_http's ServeMux
-# patterns ("PUT /kv/{key}") need at least 1.22.
-GO_MIN = (1, 22)
-GO_VERSION = f"{GO_MIN[0]}.{GO_MIN[1]}"
+# The Go tasks' language version, go.mod's go line, which also sets the standard-library API level. The Go prompts
+# state it. go_kv_http's ServeMux patterns ("PUT /kv/{key}") need at least 1.22.
+GO_VERSION = "1.22"
+# The vet checks `go test` runs on Go tasks: Go 1.27's default set, which added stdversion. stdversion rejects
+# standard-library APIs newer than GO_VERSION, which the compiler accepts; without it, a solution that uses one
+# (slices.Sorted, sync.WaitGroup.Go) would pass with Go 1.23 to 1.26 and fail with 1.27.
+GO_VET = "atomic,bools,buildtag,directive,errorsas,ifaceassert,nilfunc,printf,slog,stdversion,stringintconv,tests"
+GO_MIN = (1, 23)  # the oldest go supported: its vet has stdversion (the sandbox sets GOTOOLCHAIN=local)
 BASH = "/bin/bash"
 LD_SO_CACHE = "/etc/ld.so.cache"
 GO_CACHE_MOUNT = "/opt/go-cache"  # where sandboxes see the Go build cache
@@ -293,7 +296,8 @@ LANGS = {
         "extra": {"go.mod": f"module solution\n\ngo {GO_VERSION}\n"},
         # -timeout: a hang or deadlock fails with Go's own timeout panic, which names the running test and dumps
         # the goroutines (the blocked solution line), well before the sandbox's 60 s limit kills it silently.
-        "cmds": [["go", "test", "-race", "-count=1", "-timeout=40s"]],
+        # -vet: the same checks with every supported go (see GO_VET).
+        "cmds": [["go", "test", "-race", "-count=1", "-timeout=40s", f"-vet={GO_VET}"]],
         "final_line": HARNESS_FINAL_LINE,
     },
     "ts": {
@@ -1421,10 +1425,33 @@ def check_ts_sandbox(tasks):
         )
 
 
+# The warm-up's test package imports the standard packages the Go harnesses and references use, plus common ones
+# solutions add, so the cache also holds their vet facts (GO_VET): attempts can't keep their own cache writes.
 GO_WARM_TEST = """package solution
 
 import (
+	_ "bufio"
+	_ "bytes"
+	_ "context"
+	_ "errors"
+	_ "fmt"
+	_ "io"
+	_ "maps"
+	_ "net/http"
+	_ "net/http/httptest"
+	_ "os"
+	_ "reflect"
+	_ "slices"
+	_ "sort"
+	_ "strconv"
+	_ "strings"
+	_ "sync"
+	_ "sync/atomic"
 	"testing"
+	_ "testing/iotest"
+	_ "time"
+	_ "unicode"
+	_ "unicode/utf8"
 )
 
 func TestWarm(t *testing.T) {}
@@ -1433,7 +1460,8 @@ func TestWarm(t *testing.T) {}
 
 def prepare_go_cache(directory):
     """Warm a Go build cache in `directory` and enable it for all sandboxes (sets GO_CACHE).
-    Only trusted code runs while the cache is writable: `go build -race std` and an empty test package.
+    Only trusted code runs while the cache is writable: `go build -race std` and a test package that only imports
+    standard packages (GO_WARM_TEST).
     Exits if warming or the overlay doesn't work: without the cache every Go attempt compiles the race-instrumented
     standard library, which takes most of the time limit, so correct solutions could fail with time_limit."""
     global GO_CACHE
@@ -1682,9 +1710,9 @@ def check_asm_target(langs):
 
 
 def check_go_version(langs):
-    """Exit unless the sandbox's go is GO_MIN or newer when Go tasks are selected (`langs`). An older go can't build
-    their module (the sandbox sets GOTOOLCHAIN=local), and every Go attempt would fail with a build error the model
-    can't act on."""
+    """Exit unless the sandbox's go is GO_MIN or newer when Go tasks are selected (`langs`). With an older go every
+    Go attempt would fail with an error the model can't act on: its vet has no stdversion check (GO_VET), and go
+    1.21 and older can't build the module (the sandbox sets GOTOOLCHAIN=local)."""
     if "go" not in langs:
         return
     go = sandbox_tool("go")[0] or "go"  # the go that builds the solutions, not one earlier on the host PATH
@@ -1701,8 +1729,8 @@ def check_go_version(langs):
     else:
         if not too_old:
             return
-        error = f"{go} is {version}, older than Go {GO_VERSION}"
-    sys.exit(f"{error}; the Go tasks need Go {GO_VERSION} or later\nskip them with {skip_hint('go')}")
+        error = f"{go} is {version}, older than Go {GO_MIN[0]}.{GO_MIN[1]}"
+    sys.exit(f"{error}; the Go tasks need Go {GO_MIN[0]}.{GO_MIN[1]} or later\nskip them with {skip_hint('go')}")
 
 
 def skip_hint(skipped):
