@@ -1427,7 +1427,8 @@ func TestWarm(t *testing.T) {}
 def prepare_go_cache(directory):
     """Warm a Go build cache in `directory` and enable it for all sandboxes (sets GO_CACHE).
     Only trusted code runs while the cache is writable: `go build -race std` and an empty test package.
-    Falls back to an empty cache per sandbox (with a warning) if overlays or warming don't work."""
+    Exits if warming or the overlay doesn't work: without the cache every Go attempt compiles the race-instrumented
+    standard library, which takes most of the time limit, so correct solutions could fail with time_limit."""
     global GO_CACHE
     directory = Path(directory)
     work = directory / "warm-src"
@@ -1446,26 +1447,27 @@ def prepare_go_cache(directory):
         go_cache_rw=cache,
     )
     if warm.rc != 0:
-        log(
-            f"go: warning: warming the build cache failed; each Go attempt compiles the standard library "
-            f"from scratch and may hit the {CMD_TIMEOUT_S} s limit:\n{clip(warm.out)}",
-            err=True,
-        )
-        return
+        go_cache_exit(f"warming the build cache failed:\n{clip(warm.out)}")
     GO_CACHE = cache
     probe = run_cmd(
         [BASH, "-ec", f"touch {GO_CACHE_MOUNT}/llm-bench-probe\n" + shlex.join(LANGS["go"]["cmds"][-1])], work
     )
     if probe.rc != 0 or (cache / "llm-bench-probe").exists():
         GO_CACHE = None
-        log(
-            "go: warning: the warmed build cache can't be mounted as a private overlay (needs bubblewrap 0.11+ "
-            f"and overlayfs in user namespaces); each Go attempt compiles the standard library from scratch "
-            f"and may hit the {CMD_TIMEOUT_S} s limit:\n{clip(probe.out)}",
-            err=True,
+        go_cache_exit(
+            "the warmed build cache can't be mounted as a private overlay (needs bubblewrap 0.11+ and overlayfs "
+            f"in user namespaces):\n{clip(probe.out)}"
         )
-        return
     log(f"go: build cache ready in {time.monotonic() - t0:.0f}s", err=True)
+
+
+def go_cache_exit(problem):
+    """Exit because the Go build cache can't be used (`problem`), with how to skip the Go tasks."""
+    sys.exit(
+        f"go: {problem}\nwithout the cache each Go attempt compiles the race-instrumented standard library from "
+        f"scratch, which takes most of the {CMD_TIMEOUT_S} s limit, so correct solutions could fail\n"
+        f"skip the Go tasks with {skip_hint('go')}"
+    )
 
 
 def feedback(stage, cmd, out):
@@ -1669,8 +1671,12 @@ def check_asm_target(langs):
         if target.startswith("x86_64-") and not target.endswith("x32"):
             return
         error = f"gcc targets {target or '(nothing)'}, not x86-64"
-    hint = " ".join(f"--task '{spec['prefix']}_*'" for lang, spec in LANGS.items() if lang != "asm")
-    sys.exit(f"{error}; the assembly tasks need an x86-64 Linux host and gcc\nskip them with {hint}")
+    sys.exit(f"{error}; the assembly tasks need an x86-64 Linux host and gcc\nskip them with {skip_hint('asm')}")
+
+
+def skip_hint(skipped):
+    """The --task options that select every language's tasks except those of the language `skipped`."""
+    return " ".join(f"--task '{spec['prefix']}_*'" for lang, spec in LANGS.items() if lang != skipped)
 
 
 def sandbox_tool(name):
