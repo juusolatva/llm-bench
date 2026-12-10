@@ -16,7 +16,8 @@ static long parse_unary(parser *ps) {
     skip_spaces(ps);
     if (*ps->p == '-') {
         ps->p++;
-        return -parse_unary(ps);
+        long v = parse_unary(ps);
+        return ps->error ? 0 : -v;
     }
     if (*ps->p == '(') {
         ps->p++;
@@ -62,6 +63,7 @@ static long parse_sum(parser *ps) {
         if (ps->error || (op != '+' && op != '-')) return v;
         ps->p++;
         long rhs = parse_product(ps);
+        if (ps->error) return 0;
         v = op == '+' ? v + rhs : v - rhs;
     }
 }

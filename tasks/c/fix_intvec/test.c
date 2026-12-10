@@ -13,11 +13,17 @@ int iv_push(intvec *v, int x);
 int iv_remove_at(intvec *v, size_t i);
 void iv_free(intvec *v);
 
-#define HARNESS_CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
+#define HARNESS_CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); harness_doing = NULL; exit(1); } } while (0)
 
-/* The operation in progress, named when a sanitizer stops the program (its report names only lines of the harness). */
+/* The operation in progress (NULL after the last one or a failed check), named when a sanitizer stops the program (its
+   report names only lines of the harness). */
 static const char *harness_doing = "";
 static void harness_on_death(void) {
+    if (!harness_doing) {
+        fputs("the sanitizer stopped the program when no operation was in progress: at exit, LeakSanitizer reports "
+              "memory that was allocated but never freed (its stack above shows where)\n", stderr);
+        return;
+    }
     fprintf(stderr, "the sanitizer stopped the program during, or while the harness checked the result of: %s\n", harness_doing);
 }
 
@@ -28,6 +34,18 @@ static void harness_set_death_callback(void (*cb)(void)) {
     void *ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : NULL;
     void (*set)(void (*)(void)) = ub ? (void (*)(void (*)(void)))dlsym(ub, "__sanitizer_set_death_callback") : NULL;
     if (set) set(cb);
+}
+/* Shrink f's allocation to exactly its len elements (cap = len). A failure is the harness's own, so no operation is
+   named for it. */
+static void harness_shrink(intvec *f) {
+    int *shrunk = realloc(f->data, f->len * sizeof *f->data);
+    if (!shrunk) {
+        harness_doing = NULL;
+        fputs("harness: allocation failed\n", stderr);
+        exit(2);
+    }
+    f->data = shrunk;
+    f->cap = f->len;
 }
 int main(void) {
     harness_set_death_callback(harness_on_death);
@@ -91,10 +109,8 @@ int main(void) {
     }
     HARNESS_CHECK(f.len == 100, "after pushing 0..99: len = %zu, want 100", f.len);
     for (int round = 0; round < 2; round++) {
-        int *shrunk = realloc(f.data, f.len * sizeof *f.data);
-        if (!shrunk) { fputs("harness: allocation failed\n", stderr); exit(2); }
-        f.data = shrunk;
-        f.cap = n = f.len;
+        harness_shrink(&f);
+        n = f.len;
         size_t i = round == 0 ? 0 : n - 1;
         snprintf(doing, sizeof doing, "iv_remove_at(f, %zu) with len == cap == %zu (allocation shrunk to len elements, "
                  "after pushing 0..99%s)", i, n, round ? " and iv_remove_at(f, 0)" : "");
@@ -108,6 +124,7 @@ int main(void) {
     }
     harness_doing = "iv_free(f)";
     iv_free(&f);
+    harness_doing = NULL;
     puts("harness: all checks passed");
     return 0;
 }

@@ -29,10 +29,16 @@ static void harness_put_escaped(const char *s) {
     }
     fputc('"', stderr);
 }
-/* The call in progress, named when a sanitizer stops the program (its report names only lines of the harness). */
+/* The call in progress (NULL between calls), named when a sanitizer stops the program (its report names only lines
+   of the harness). */
 static const char *harness_line;
 static size_t harness_ks, harness_vs;
 static void harness_on_death(void) {
+    if (!harness_line) {
+        fputs("the sanitizer stopped the program when no call was in progress: at exit, LeakSanitizer reports memory "
+              "that was allocated but never freed (its stack above shows where)\n", stderr);
+        return;
+    }
     fputs("the sanitizer stopped the program during parse_kv(", stderr);
     harness_put_escaped(harness_line);
     fprintf(stderr, ", key, %zu, val, %zu), where key has %zu bytes and val has %zu bytes\n", harness_ks, harness_vs,
@@ -41,12 +47,12 @@ static void harness_on_death(void) {
 /* Whether the n bytes at p contain a NUL (no access when n is 0, where p may be NULL). */
 static int harness_has_nul(const char *p, size_t n) { return n > 0 && memchr(p, '\0', n) != NULL; }
 static void harness_t(const char *line, size_t ks, size_t vs, int want, const char *wk, const char *wv) {
-    harness_line = line, harness_ks = ks, harness_vs = vs;
     size_t n = strlen(line) + 1;
     char *l = harness_alloc(n); memcpy(l, line, n);
     char *k = harness_alloc(ks), *v = harness_alloc(vs);   /* exact sizes: ASan catches overflows */
     if (ks) memset(k, 'X', ks);                             /* malloc(0) may return NULL */
     if (vs) memset(v, 'X', vs);
+    harness_line = line, harness_ks = ks, harness_vs = vs;
     int r = parse_kv(l, k, ks, v, vs);
     if (r == 1 && (!harness_has_nul(k, ks) || !harness_has_nul(v, vs))) {
         fputs("parse_kv(", stderr);
@@ -76,6 +82,7 @@ static void harness_t(const char *line, size_t ks, size_t vs, int want, const ch
         harness_fails++;
     }
     free(l); free(k); free(v);
+    harness_line = NULL;
 }
 /* Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports), so it is set
    there too. */
