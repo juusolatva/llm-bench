@@ -206,6 +206,7 @@ def test_print_summary_csv(capsys):
     (rec,) = csv.DictReader(out.splitlines())
     assert rec == {
         "endpoint": "e",
+        "tag": "",
         "model": "m",
         "settings": "s1",
         "tasks": "2",
@@ -282,7 +283,17 @@ def test_print_summary_per_task_csv(capsys):
         ("a", "go_b", "go", "1", "1", "0"),
         ("b", "py_a", "python", "1", "1", "1"),
     ]
-    assert list(recs[0]) == ["endpoint", "model", "settings", "task", "lang", "trials", "passed", "passed_on_first"]
+    assert list(recs[0]) == [
+        "endpoint",
+        "tag",
+        "model",
+        "settings",
+        "task",
+        "lang",
+        "trials",
+        "passed",
+        "passed_on_first",
+    ]
 
 
 def test_print_summary_no_results_csv(capsys):
@@ -297,3 +308,32 @@ PER_TASK_ROWS = [
     row("go_b", 2, lang="go", model="a"),
     row("py_a", 1, model="b"),
 ]
+
+
+def test_print_summary_separates_tags(capsys):
+    rows = [
+        row("py_a", 1, tag="vulkan", seconds=1.0),
+        row("py_a", 0, tag="rocm", seconds=3.0),
+        row("py_a", 1, seconds=2.0),  # written without --tag, or before rows recorded it
+    ]
+    llm_bench.print_summary(rows)
+    out = capsys.readouterr().out
+    lines = out[out.index("\ntag") :].strip().splitlines()
+    assert lines[0].split()[:2] == ["tag", "model"]
+    assert {line.split()[0]: line.split()[2] for line in lines[1:4]} == {"vulkan": "1/1", "-": "1/1", "rocm": "0/1"}
+    llm_bench.print_summary(rows, fmt="csv", per_task=True)
+    recs = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert sorted((r["tag"], r["passed"]) for r in recs) == [("", "1"), ("rocm", "0"), ("vulkan", "1")]
+
+
+def test_print_summary_names_tags_in_model_labels(capsys):
+    rows = [row("py_a", 1, tag="vulkan"), row("py_b", 0, tag="vulkan"), row("py_a", 1, tag="rocm")]
+    llm_bench.print_summary(rows, per_task=True)
+    out = capsys.readouterr().out
+    assert "scores aren't comparable: m (rocm) (missing py_b)" in out
+    assert "task m (rocm) m (vulkan)" in out  # the per-task table's header
+
+
+def test_print_summary_without_several_tags_has_no_tag_column(capsys):
+    llm_bench.print_summary([row("py_a", 1, tag="vulkan"), row("py_b", 1, tag="vulkan")])
+    assert table_lines(capsys.readouterr().out)[0].split()[0] == "model"

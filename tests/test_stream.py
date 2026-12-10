@@ -476,14 +476,44 @@ def test_summary_shows_the_new_columns_only_with_data(capsys):
     out = capsys.readouterr().out
     assert "prompt_s" not in out
     assert "gen_tok/s" not in out
-    assert "pp_tok/s" not in out
+    assert "tok/s" in out.split()  # throughput stands in for the generation speed
     streamed = [row("py_a", 1, usage_seconds=3.0, prompt_seconds=1.0, pp_tok_per_s=1234.4)]
     llm_bench.print_summary(streamed)
     lines = capsys.readouterr().out.splitlines()
     header = next(line for line in lines if "pass@1" in line).split()
     values = next(line for line in lines if line.startswith("m ")).split()
     cells = dict(zip(header, values, strict=True))
-    assert (cells["sec"], cells["prompt_s"], cells["gen_tok/s"], cells["pp_tok/s"]) == ("1.0", "1.0", "2.5", "1234")
+    assert (cells["sec"], cells["prompt_s"], cells["gen_tok/s"]) == ("1.0", "1.0", "2.5")
+    assert "tok/s" not in cells  # prompt_s, compl_tok and gen_tok/s give it
+    assert "pp_tok/s" not in cells  # only in the summary CSV
+
+
+def test_summary_keeps_throughput_while_some_model_has_no_generation_speed(capsys):
+    rows = [
+        row("py_a", 1, model="a", completion_tokens=100, usage_seconds=4.0, prompt_seconds=None),
+        row("py_a", 1, model="b", completion_tokens=100, usage_seconds=5.0, prompt_seconds=None),
+    ]
+    llm_bench.print_summary(rows)
+    lines = capsys.readouterr().out.splitlines()
+    header = next(line for line in lines if "pass@1" in line).split()
+    cells = {
+        line.split()[0]: dict(zip(header, line.split(), strict=True)) for line in lines if line[:2] in ("a ", "b ")
+    }
+    assert (cells["a"]["tok/s"], cells["b"]["tok/s"]) == ("25.0", "20.0")
+    rows[1]["prompt_seconds"] = 1.0  # b has a generation speed, a doesn't: tok/s stays, for both
+    llm_bench.print_summary(rows)
+    lines = capsys.readouterr().out.splitlines()
+    header = next(line for line in lines if "pass@1" in line).split()
+    cells = {
+        line.split()[0]: dict(zip(header, line.split(), strict=True)) for line in lines if line[:2] in ("a ", "b ")
+    }
+    assert (cells["a"]["tok/s"], cells["a"]["gen_tok/s"]) == ("25.0", "-")
+    assert (cells["b"]["tok/s"], cells["b"]["gen_tok/s"]) == ("20.0", "25.0")
+    rows[0]["prompt_seconds"] = 2.0  # every model has a generation speed: tok/s goes
+    llm_bench.print_summary(rows)
+    header = next(line for line in capsys.readouterr().out.splitlines() if "pass@1" in line).split()
+    assert "tok/s" not in header
+    assert "gen_tok/s" in header
 
 
 def test_summary_csv_has_the_new_columns(capsys):

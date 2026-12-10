@@ -2,6 +2,7 @@
 
 import csv
 import re
+from types import SimpleNamespace
 
 import pytest
 from conftest import read_csv
@@ -194,3 +195,37 @@ def test_read_results_usage_seconds_empty_in_old_rows(tmp_path):
         "endpoint,model,task,lang,passed,passed_on,usage_seconds\ne,m,py_a,python,1,1,2.5\ne,m,py_b,python,1,1,\n"
     )
     assert [r["usage_seconds"] for r in llm_bench.read_results(path)] == [2.5, None]
+
+
+def write_results_without(path, missing, tags=("",)):
+    """A results file written by an older version without the column missing, one row per tag (if it has tags)."""
+    header = [f for f in llm_bench.FIELDS if f != missing]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
+        w.writeheader()
+        for tag in tags:
+            w.writerow(
+                {k: "" for k in header} | {"endpoint": "e", "model": "m", "task": "py_a", "lang": "python", "tag": tag}
+            )
+
+
+def test_check_results_file_gives_old_rows_the_runs_tag(tmp_path):
+    path = tmp_path / "results_e_rocm.csv"
+    write_results_without(path, "tag")
+    llm_bench.check_results_file(path, "rocm")
+    (r,) = read_csv(path)
+    assert r["tag"] == "rocm"  # the file name came from the tag, so its rows belong to it
+
+
+def test_output_paths_upgrades_old_results_with_the_runs_tag(tmp_path):
+    write_results_without(tmp_path / "results_e_rocm.csv", "tag")
+    ((path, _),) = llm_bench.output_paths(SimpleNamespace(output_dir=tmp_path, tag="rocm"), {"e": ["m"]}).values()
+    assert path == tmp_path / "results_e_rocm.csv"
+    assert [r["tag"] for r in read_csv(path)] == ["rocm"]
+
+
+def test_check_results_file_keeps_recorded_tags(tmp_path):
+    path = tmp_path / "results_e.csv"
+    write_results_without(path, "reasoning_tokens", tags=("vulkan", ""))
+    llm_bench.check_results_file(path, "other")  # the file already has a tag column: its tags stay as they are
+    assert [r["tag"] for r in read_csv(path)] == ["vulkan", ""]

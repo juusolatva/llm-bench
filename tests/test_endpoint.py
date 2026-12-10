@@ -450,3 +450,11 @@ def test_warm_up_reply_from_another_model_skips_the_model(mock_server, tmp_path)
     rows = run_endpoint(s, tmp_path, models=["a"], tasks=TASKS[:2])
     assert [(r["finish_reason"], r["fail_stage"]) for r in rows] == [("wrong_model", "load")] * 2
     assert s.requests == []
+
+
+@pytest.mark.parametrize(("tag", "recorded"), [("rocm", "rocm"), (None, "")])
+def test_rows_record_the_tag(mock_server, tmp_path, tag, recorded):
+    s = mock_server(replies=["no code here"])
+    (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1], tag=tag)
+    assert row["tag"] == recorded
+    assert read_csv(tmp_path / "results.csv")[0]["tag"] == recorded
