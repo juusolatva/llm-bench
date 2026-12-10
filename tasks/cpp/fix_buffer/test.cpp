@@ -65,18 +65,23 @@ static std::string harness_desc(const Buffer& b) {
     return s + (b.size() > 16 ? "\"..." : "\"");
 }
 
-// Move assignment from a source that is then destroyed as it is: the source must no longer own the memory it gave
-// away (a double free otherwise).
-static void harness_move_assign_then_destroy() {
-    harness_doing = "{ Buffer s(4); s[0] = 'z'; Buffer d(1); d = std::move(s); } (s and d are destroyed at the end "
-                    "of the block)";
-    Buffer s(4);
-    s[0] = 'z';
-    Buffer d(1);
-    d = std::move(s);
-    HARNESS_CHECK(harness_holds(d, std::string("z\0\0\0", 4)) && s.size() == 0,
-                  "Buffer s(4); s[0] = 'z'; Buffer d(1); d = std::move(s): d has %s and s.size() = %zu; want "
-                  "\"z\\x00\\x00\\x00\" and 0", harness_desc(d).c_str(), s.size());
+// The last check, then the final line. The check is a move assignment from a source that is then destroyed as it is:
+// the source must no longer own the memory it gave away (a double free otherwise). The marker is cleared before the
+// final line, so a crash in main's closing destructors or a leak report at exit isn't blamed on a check.
+static void harness_finish() {
+    {
+        harness_doing = "{ Buffer s(4); s[0] = 'z'; Buffer d(1); d = std::move(s); } (s and d are destroyed at the end "
+                        "of the block)";
+        Buffer s(4);
+        s[0] = 'z';
+        Buffer d(1);
+        d = std::move(s);
+        HARNESS_CHECK(harness_holds(d, std::string("z\0\0\0", 4)) && s.size() == 0,
+                      "Buffer s(4); s[0] = 'z'; Buffer d(1); d = std::move(s): d has %s and s.size() = %zu; want "
+                      "\"z\\x00\\x00\\x00\" and 0", harness_desc(d).c_str(), s.size());
+    }
+    harness_doing = nullptr;
+    std::puts("harness: all checks passed");
 }
 
 int main() {
@@ -160,5 +165,5 @@ int main() {
     HARNESS_CHECK(w.size() == 200 && harness_at(w[10], 0) == 5 && harness_at(w[10], 15) == 6,
                   "copy w = v of that vector: w.size() = %zu, w[10][0] = %d, w[10][15] = %d; want 200, 5 and 6",
                   w.size(), w.size() > 10 ? harness_at(w[10], 0) : -1, w.size() > 10 ? harness_at(w[10], 15) : -1);
-    harness_move_assign_then_destroy(); harness_doing = nullptr; std::puts("harness: all checks passed");
+    harness_finish();
 }
