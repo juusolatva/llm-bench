@@ -3198,8 +3198,9 @@ def lang_order(lang):
 def summary_layout(groups):
     """What the summary tables show: whether there are several rounds, an endpoint column (with one endpoint, it's
     printed above the table instead), a tag column (only with several tags), a settings column, reasoning tokens, the times of streamed replies (prompt
-    seconds and generation speed), throughput (only without any generation speed: prompt seconds, completion tokens
-    and generation speed already give it), and the languages that were run. The prompt processing speed is only in
+    seconds and generation speed), throughput (only when some model has no generation speed: for the others, prompt
+    seconds, completion tokens and generation speed already give it, but in a mixed table it's the speed every model
+    has), and the languages that were run. The prompt processing speed is only in
     the summary CSV: one synthetic near-full-context prompt per model and run, unlike the task replies' prompt_s."""
     return {
         "repeated": any(n > 1 for g in groups for n in g["trials"]),
@@ -3208,7 +3209,7 @@ def summary_layout(groups):
         "show_settings": len({g["settings"] for g in groups}) > 1,
         "reasoning": any_known(groups, "rt"),
         "streamed": any_known(groups, "prompt_s", "gtps"),
-        "throughput": not any_known(groups, "gtps"),
+        "throughput": any(g["gtps"] is None for g in groups),
         "langs": sorted({lang for g in groups for lang in g["langs"]}, key=lang_order),
     }
 
