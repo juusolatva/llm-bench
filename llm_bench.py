@@ -3197,21 +3197,32 @@ def lang_order(lang):
 
 def summary_layout(groups):
     """What the summary tables show: whether there are several rounds, an endpoint column (with one endpoint, it's
-    printed above the table instead), a tag column (only with several tags), a settings column, reasoning tokens, the times of streamed replies (prompt
-    seconds and generation speed), throughput (only when some model has no generation speed: for the others, prompt
-    seconds, completion tokens and generation speed already give it, but in a mixed table it's the speed every model
-    has), and the languages that were run. The prompt processing speed is only in
-    the summary CSV: one synthetic near-full-context prompt per model and run, unlike the task replies' prompt_s."""
+    printed above the table instead), a tag column, a settings column (each only with several values), reasoning
+    tokens, the times of streamed replies (prompt seconds and generation speed), throughput (only when some model
+    has no generation speed: for the others, prompt seconds, completion tokens and generation speed already give
+    it, but in a mixed table it's the speed every model has), and the languages that were run. The prompt
+    processing speed is only in the summary CSV: one synthetic near-full-context prompt per model and run, unlike
+    the task replies' prompt_s."""
     return {
         "repeated": any(n > 1 for g in groups for n in g["trials"]),
-        "show_endpoint": len({g["endpoint"] for g in groups}) > 1,
-        "show_tag": len({g["tag"] for g in groups}) > 1,
-        "show_settings": len({g["settings"] for g in groups}) > 1,
+        "show_endpoint": several(groups, "endpoint"),
+        "show_tag": several(groups, "tag"),
+        "show_settings": several(groups, "settings"),
         "reasoning": any_known(groups, "rt"),
         "streamed": any_known(groups, "prompt_s", "gtps"),
-        "throughput": any(g["gtps"] is None for g in groups),
+        "throughput": not all_known(groups, "gtps"),
         "langs": sorted({lang for g in groups for lang in g["langs"]}, key=lang_order),
     }
+
+
+def several(groups, key):
+    """Whether the groups have more than one value of key."""
+    return len({g[key] for g in groups}) > 1
+
+
+def all_known(groups, key):
+    """Whether every group has a value (not None) for key."""
+    return all(g[key] is not None for g in groups)
 
 
 def any_known(groups, *keys):
