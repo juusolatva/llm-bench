@@ -88,6 +88,55 @@ func TestOrderAndConcurrency(t *testing.T) {
 	}
 }
 
+// harnessFirstClaim runs ParallelMap(inputs 0..9, workers 2) with the calls for input 0 and for inputs 2-9 running
+// until released and the call for input 1 returning at once. It returns the input of the first call to start after
+// input 1's returned (the first for inputs 2-9), or -1 if none started within 2 s.
+func harnessFirstClaim() int {
+	release := make(chan struct{})
+	started := make(chan int, 10) // inputs >= 2 in the order their calls started
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = ParallelMap(context.Background(), []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 2, func(ctx context.Context, x int) (int, error) {
+			if x == 1 {
+				return x, nil
+			}
+			if x >= 2 {
+				started <- x
+			}
+			select { // released below, or after 2 s if that never happens
+			case <-release:
+			case <-time.After(2 * time.Second):
+			}
+			return x, nil
+		})
+	}()
+	first := -1
+	select {
+	case first = <-started:
+	case <-time.After(2 * time.Second):
+	}
+	close(release)
+	<-done
+	return first
+}
+
+func TestClaimOrder(t *testing.T) {
+	const cs = "ParallelMap(inputs 0..9, workers 2) with the calls for input 0 and for inputs 2-9 running until released and the call for input 1 returning at once"
+	// Inputs 0 and 1 claim the two workers. Input 1's call frees its worker at once, and input 2 is then the
+	// earliest input waiting for one, so the next call to start must be input 2's. Repeated, because a solution that
+	// doesn't keep the order picks a waiting input at random and is sometimes right.
+	for round := 0; round < 30; round++ {
+		switch first := harnessFirstClaim(); first {
+		case 2:
+		case -1:
+			t.Fatalf("%s: no call for inputs 2-9 started within 2 s, although input 1's call returned at once and freed a worker", cs)
+		default:
+			t.Fatalf("%s: the first call for inputs 2-9 to start was for input %d, want input 2 (inputs claim workers in order, so once input 1's call has returned, input 2 is the earliest input waiting for a worker)", cs, first)
+		}
+	}
+}
+
 func TestEmpty(t *testing.T) {
 	got, err := ParallelMap(context.Background(), nil, 3, func(ctx context.Context, x int) (int, error) {
 		t.Error("f called for empty inputs")

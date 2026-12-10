@@ -111,6 +111,11 @@ TS_PACKAGE = None
 NODE_MIN = (22, 0)  # oldest supported Node (major, minor)
 TS_MIN = (5, 5)  # oldest TypeScript that accepts "target": "es2023"
 TS_MAX_MAJOR = 6  # TypeScript 7 runs a native compiler from separate platform packages the sandbox doesn't mount
+# The Go tasks' language version: go.mod's go line, which also sets the standard-library API level, and the oldest
+# go that can build them (the sandbox sets GOTOOLCHAIN=local). The Go prompts state it. go_kv_http's ServeMux
+# patterns ("PUT /kv/{key}") need at least 1.22.
+GO_MIN = (1, 22)
+GO_VERSION = f"{GO_MIN[0]}.{GO_MIN[1]}"
 BASH = "/bin/bash"
 LD_SO_CACHE = "/etc/ld.so.cache"
 GO_CACHE_MOUNT = "/opt/go-cache"  # where sandboxes see the Go build cache
@@ -285,8 +290,10 @@ LANGS = {
         "sol": "solution.go",
         "test": "solution_test.go",
         "tags": ("go", "golang"),
-        "extra": {"go.mod": "module solution\n\ngo 1.22\n"},
-        "cmds": [["go", "test", "-race", "-count=1"]],
+        "extra": {"go.mod": f"module solution\n\ngo {GO_VERSION}\n"},
+        # -timeout: a hang or deadlock fails with Go's own timeout panic, which names the running test and dumps
+        # the goroutines (the blocked solution line), well before the sandbox's 60 s limit kills it silently.
+        "cmds": [["go", "test", "-race", "-count=1", "-timeout=40s"]],
         "final_line": HARNESS_FINAL_LINE,
     },
     "ts": {
@@ -1674,6 +1681,30 @@ def check_asm_target(langs):
     sys.exit(f"{error}; the assembly tasks need an x86-64 Linux host and gcc\nskip them with {skip_hint('asm')}")
 
 
+def check_go_version(langs):
+    """Exit unless the sandbox's go is GO_MIN or newer when Go tasks are selected (`langs`). An older go can't build
+    their module (the sandbox sets GOTOOLCHAIN=local), and every Go attempt would fail with a build error the model
+    can't act on."""
+    if "go" not in langs:
+        return
+    go = sandbox_tool("go")[0] or "go"  # the go that builds the solutions, not one earlier on the host PATH
+    env = {**os.environ, "GOTOOLCHAIN": "local"}  # never download a newer toolchain to answer
+    try:
+        result = subprocess.run(
+            [go, "env", "GOVERSION"], check=True, capture_output=True, text=True, timeout=10, cwd="/", env=env
+        )
+        version = result.stdout.strip()
+        match = re.search(r"\bgo(\d+\.\d+)", version)  # "go1.27.4-X:nodwarf5", "devel go1.28-abcdef ..."
+        too_old = version_tuple(match.group(1) if match else version)[:2] < GO_MIN
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        error = f"cannot ask go for its version: {exc}"
+    else:
+        if not too_old:
+            return
+        error = f"{go} is {version}, older than Go {GO_VERSION}"
+    sys.exit(f"{error}; the Go tasks need Go {GO_VERSION} or later\nskip them with {skip_hint('go')}")
+
+
 def skip_hint(skipped):
     """The --task options that select every language's tasks except those of the language `skipped`."""
     return " ".join(f"--task '{spec['prefix']}_*'" for lang, spec in LANGS.items() if lang != skipped)
@@ -1733,6 +1764,7 @@ def check_toolchains(tasks):
     langs = {t["lang"] for t in tasks}
     check_tools_found(needed_tools(langs))
     check_asm_target(langs)
+    check_go_version(langs)
     if "rust" in langs:
         RUST_SYSROOT = resolved_or_exit(resolve_rust_sysroot, "cannot resolve isolated Rust toolchain")
     if "ts" in langs:

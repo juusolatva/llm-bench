@@ -34,6 +34,16 @@ def test_ts_prompts_share_the_rules_block():
     assert next(iter(ts_rules)).startswith("Write the code in `solution.ts`.")
 
 
+def test_go_prompts_state_the_module_version():
+    """Go prompts end with the same paragraph, which states the go.mod version LANGS writes (it gates newer language
+    features and standard-library APIs), so the prompts and go.mod can't drift apart."""
+    rules = {t["prompt"].rsplit("\n\n", 1)[-1] for t in BUILTIN_TASKS if t["lang"] == "go"}
+    assert len(rules) == 1
+    go_mod = llm_bench.LANGS["go"]["extra"]["go.mod"]
+    assert f"\ngo {llm_bench.GO_VERSION}\n" in go_mod
+    assert next(iter(rules)).startswith(f"The module's `go.mod` says `go {llm_bench.GO_VERSION}`")
+
+
 @pytest.mark.parametrize("task", BUILTIN_TASKS, ids=[t["name"] for t in BUILTIN_TASKS])
 def test_builtin_harnesses_print_the_final_line(task):
     """Each harness prints its language's final line, which run_task requires (Rust: libtest prints it). Go

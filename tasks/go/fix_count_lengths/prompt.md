@@ -20,3 +20,5 @@ func CountLengths(words []string) map[int]int {
 	return counts
 }
 ```
+
+The module's `go.mod` says `go 1.22`, which also sets the standard-library API level: use no language feature or standard-library API added after Go 1.22 (for example no range-over-func iterators, `slices.Sorted`, `maps.Keys` or `sync.WaitGroup.Go`).

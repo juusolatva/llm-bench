@@ -308,3 +308,57 @@ def test_check_toolchains_reports_a_missing_nm(monkeypatch):
     monkeypatch.setattr(llm_bench.shutil, "which", lambda name, path=None: None if name == "nm" else f"/usr/bin/{name}")
     with pytest.raises(SystemExit, match=r"missing toolchains on PATH: nm\n"):
         llm_bench.check_toolchains([{"lang": "asm"}])
+
+
+def fake_go_version(monkeypatch, answer):
+    """Every tool exists; `go env GOVERSION` answers `answer` (a string, or an exception to raise)."""
+    monkeypatch.setattr(llm_bench.shutil, "which", lambda name, path=None: f"/usr/bin/{name}")
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append((cmd, kw.get("env", {}).get("GOTOOLCHAIN")))
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(stdout=answer)
+
+    monkeypatch.setattr(llm_bench.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "answer", ["go1.22.0\n", "go1.22\n", "go1.27.4-X:nodwarf5\n", "devel go1.28-abcdef Mon Jan 1 00:00:00 2027 +0000\n"]
+)
+def test_check_toolchains_accepts_go_from_the_minimum_version(monkeypatch, answer):
+    """The version check asks the sandbox's go with GOTOOLCHAIN=local, as the sandbox runs it, so it never
+    downloads a toolchain."""
+    calls = fake_go_version(monkeypatch, answer)
+    llm_bench.check_toolchains([{"lang": "go"}])
+    assert calls == [(["/usr/bin/go", "env", "GOVERSION"], "local")]
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        ("go1.21.13\n", r"/usr/bin/go is go1\.21\.13, older than Go 1\.22"),
+        ("\n", "cannot ask go for its version: unrecognized version ''"),
+        (llm_bench.subprocess.CalledProcessError(1, ["go"]), "cannot ask go for its version"),
+        (llm_bench.subprocess.TimeoutExpired(["go"], 10), "cannot ask go for its version"),
+        (FileNotFoundError("go"), "cannot ask go for its version"),
+    ],
+)
+def test_check_toolchains_rejects_old_go(monkeypatch, answer, message):
+    """An older go can't build the Go tasks' module (go.mod's go line); the run stops with the --task flags that skip
+    the Go tasks."""
+    fake_go_version(monkeypatch, answer)
+    with pytest.raises(SystemExit) as exc:
+        llm_bench.check_toolchains([{"lang": "python"}, {"lang": "go"}])
+    text = str(exc.value)
+    assert re.search(message, text)
+    assert f"the Go tasks need Go {llm_bench.GO_VERSION} or later" in text
+    others = [spec["prefix"] for lang, spec in llm_bench.LANGS.items() if lang != "go"]
+    assert text.endswith("skip them with " + " ".join(f"--task '{p}_*'" for p in others))
+
+
+def test_check_toolchains_asks_go_only_for_go_tasks(monkeypatch):
+    fake_go_version(monkeypatch, AssertionError("must not run go"))
+    llm_bench.check_toolchains([{"lang": "c"}, {"lang": "bash"}])
