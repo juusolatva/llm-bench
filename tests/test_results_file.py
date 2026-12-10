@@ -194,3 +194,27 @@ def test_read_results_usage_seconds_empty_in_old_rows(tmp_path):
         "endpoint,model,task,lang,passed,passed_on,usage_seconds\ne,m,py_a,python,1,1,2.5\ne,m,py_b,python,1,1,\n"
     )
     assert [r["usage_seconds"] for r in llm_bench.read_results(path)] == [2.5, None]
+
+
+def test_check_results_file_gives_old_rows_the_runs_tag(tmp_path):
+    old = [f for f in llm_bench.FIELDS if f != "tag"]
+    path = tmp_path / "results_e_rocm.csv"
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=old)
+        w.writeheader()
+        w.writerow({k: "" for k in old} | {"endpoint": "e", "model": "m", "task": "py_a", "lang": "python"})
+    llm_bench.check_results_file(path, "rocm")
+    (r,) = read_csv(path)
+    assert r["tag"] == "rocm"  # the file name came from the tag, so its rows belong to it
+
+
+def test_check_results_file_keeps_recorded_tags(tmp_path):
+    path = tmp_path / "results_e.csv"
+    header = [f for f in llm_bench.FIELDS if f != "reasoning_tokens"]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=header)
+        w.writeheader()
+        w.writerow({k: "" for k in header} | {"endpoint": "e", "model": "m", "task": "py_a", "lang": "python"})
+    llm_bench.check_results_file(path, "other")  # the file already has a tag column: its empty tags stay
+    (r,) = read_csv(path)
+    assert r["tag"] == ""

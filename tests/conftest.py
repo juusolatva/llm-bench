@@ -301,6 +301,7 @@ def opts(**kwargs):
         "max_length_finishes": None,
         "before_model": None,
         "stream": True,
+        "tag": None,
     }
     return SimpleNamespace(**{**defaults, **kwargs})
 

@@ -425,6 +425,7 @@ def load_tasks(roots):
 FIELDS = [
     "run_id",
     "endpoint",
+    "tag",
     "model",
     "task",
     "lang",
@@ -2832,6 +2833,7 @@ class EndpointRun:
         row = {
             "run_id": self.opts.run_id,
             "endpoint": self.name,
+            "tag": self.opts.tag or "",
             "model": model,
             "task": task["name"],
             "lang": task["lang"],
@@ -2995,7 +2997,7 @@ def ended_with_reply(row):
 
 
 def newest_rows(rows):
-    """{(endpoint, model, settings): {task: rows}} of the rows of each task's newest version, and the number of
+    """{(endpoint, tag, model, settings): {task: rows}} of the rows of each task's newest version, and the number of
     rows of other versions that were dropped."""
     newest = newest_configs(rows)
     tasks_by_group = {}
@@ -3005,7 +3007,7 @@ def newest_rows(rows):
         if r.get("config") != newest[(settings, r["task"])]:
             dropped += 1
             continue
-        group = tasks_by_group.setdefault((r["endpoint"], r["model"], settings), {})
+        group = tasks_by_group.setdefault((r["endpoint"], r.get("tag") or "", r["model"], settings), {})
         group.setdefault(r["task"], []).append(r)
     return tasks_by_group, dropped
 
@@ -3119,7 +3121,8 @@ def context_status(trials):
 
 
 def summarize(rows):
-    """Aggregate rows per (endpoint, model, settings). Every model with the same settings is scored on the same
+    """Aggregate rows per (endpoint, tag, model, settings): tags separate runs that differ in something the settings
+    hash can't see (e.g. the server's runtime). Every model with the same settings is scored on the same
     (newest) version of each task: rows of other versions are dropped, so a model without trials of a task's
     newest version is scored without that task. Several rows of a task are trials in different rounds.
     Throughput ("tps") is completion tokens per second of the replies that reported them (usage_seconds); None
@@ -3139,11 +3142,12 @@ def summarize(rows):
     Returns (groups, dropped row count)."""
     tasks_by_group, dropped = newest_rows(rows)
     groups = []
-    for (endpoint, model, settings), all_tasks in tasks_by_group.items():
+    for (endpoint, tag, model, settings), all_tasks in tasks_by_group.items():
         tasks = {task: scored_trials(task_rows) for task, task_rows in all_tasks.items()}
         trials = [r for task_rows in tasks.values() for r in task_rows]
         g = {
             "endpoint": endpoint,
+            "tag": tag,
             "model": model,
             "settings": settings,
             "n": len(tasks),
@@ -3193,15 +3197,18 @@ def lang_order(lang):
 
 def summary_layout(groups):
     """What the summary tables show: whether there are several rounds, an endpoint column (with one endpoint, it's
-    printed above the table instead), a settings column, reasoning tokens, the times of streamed replies (prompt
-    seconds and generation speed) and the prompt processing speed, and the languages that were run."""
+    printed above the table instead), a tag column (only with several tags), a settings column, reasoning tokens, the times of streamed replies (prompt
+    seconds and generation speed), throughput (only without any generation speed: prompt seconds, completion tokens
+    and generation speed already give it), and the languages that were run. The prompt processing speed is only in
+    the summary CSV: one synthetic near-full-context prompt per model and run, unlike the task replies' prompt_s."""
     return {
         "repeated": any(n > 1 for g in groups for n in g["trials"]),
         "show_endpoint": len({g["endpoint"] for g in groups}) > 1,
+        "show_tag": len({g["tag"] for g in groups}) > 1,
         "show_settings": len({g["settings"] for g in groups}) > 1,
         "reasoning": any_known(groups, "rt"),
         "streamed": any_known(groups, "prompt_s", "gtps"),
-        "pp": any_known(groups, "pp"),
+        "throughput": not any_known(groups, "gtps"),
         "langs": sorted({lang for g in groups for lang in g["langs"]}, key=lang_order),
     }
 
@@ -3237,9 +3244,10 @@ def spreadsheet_safe(text):
 
 def group_label(g, layout):
     """A model in notes and column headers: endpoint/model (just the model when the table has no endpoint column),
-    plus [settings] when the table has a settings column."""
+    plus (tag) and [settings] when the table has those columns; a run without a tag shows as (-)."""
     label = display_label(g["model"])
     label = f"{display_label(g['endpoint'])}/{label}" if layout["show_endpoint"] else label
+    label += f" ({display_label(g['tag']) or '-'})" if layout["show_tag"] else ""
     return label + (f" [{display_label(g['settings'])}]" if layout["show_settings"] else "")
 
 
@@ -3267,12 +3275,18 @@ def lang_cell(lang_counts, repeated):
     return f"{value:.1f}/{n}" if repeated else f"{round(value)}/{n}"
 
 
+def label_cells(g, layout):
+    """The text cells that start a model's row of the summary table: [endpoint], [tag], model, [settings]."""
+    cells = [display_label(g["endpoint"])] if layout["show_endpoint"] else []
+    cells += [display_label(g["tag"]) or "-"] if layout["show_tag"] else []
+    cells.append(display_label(g["model"]))
+    return cells + ([display_label(g["settings"])] if layout["show_settings"] else [])
+
+
 def summary_row(g, layout):
     """One model's row of the summary table as display strings."""
     repeated = layout["repeated"]
-    cells = [display_label(g["endpoint"])] if layout["show_endpoint"] else []
-    cells.append(display_label(g["model"]))
-    cells += [display_label(g["settings"])] if layout["show_settings"] else []
+    cells = label_cells(g, layout)
     if repeated:
         lo, hi = min(g["trials"]), max(g["trials"])
         cells.append(str(lo) if lo == hi else f"{lo}-{hi}")
@@ -3284,23 +3298,23 @@ def summary_row(g, layout):
     cells.append(f"{g['s']:.1f}")
     if layout["streamed"]:
         cells.append(optional_cell(g["prompt_s"]))
-    cells += [optional_cell(g["spp"]), optional_cell(g["pps"]), optional_cell(g["tps"])]
+    cells += [optional_cell(g["spp"]), optional_cell(g["pps"])]
+    if layout["throughput"]:
+        cells.append(optional_cell(g["tps"]))
     if layout["streamed"]:
         cells.append(optional_cell(g["gtps"]))
-    if layout["pp"]:
-        cells.append(optional_cell(g["pp"], 0))
     cells.append(f"{g['load']:.1f}")
     return cells
 
 
-def optional_cell(value, digits=1):
-    """A summary number with the given decimals, or "-" when it's unknown (None)."""
-    return "-" if value is None else f"{value:.{digits}f}"
+def optional_cell(value):
+    """A summary number with one decimal, or "-" when it's unknown (None)."""
+    return "-" if value is None else f"{value:.1f}"
 
 
 def summary_cells(groups, layout):
     """The summary as display strings: (header, rows, number of leading text columns)."""
-    text = (["endpoint"] if layout["show_endpoint"] else []) + ["model"]
+    text = (["endpoint"] if layout["show_endpoint"] else []) + (["tag"] if layout["show_tag"] else []) + ["model"]
     text += ["settings"] if layout["show_settings"] else []
     header = (
         text
@@ -3309,9 +3323,9 @@ def summary_cells(groups, layout):
         + (["reason_tok"] if layout["reasoning"] else [])
         + ["sec"]
         + (["prompt_s"] if layout["streamed"] else [])
-        + ["s/pass", "pass_sec", "tok/s"]
+        + ["s/pass", "pass_sec"]
+        + (["tok/s"] if layout["throughput"] else [])
         + (["gen_tok/s"] if layout["streamed"] else [])
-        + (["pp_tok/s"] if layout["pp"] else [])
         + ["load"]
     )
     return header, [summary_row(g, layout) for g in groups], len(text)
@@ -3329,6 +3343,7 @@ def summary_records(groups, layout):
         spread = has_spread(g)
         rec = {
             "endpoint": spreadsheet_safe(g["endpoint"]),
+            "tag": spreadsheet_safe(g["tag"]),
             "model": spreadsheet_safe(g["model"]),
             "settings": spreadsheet_safe(g["settings"]),
             "tasks": g["n"],
@@ -3384,6 +3399,7 @@ def per_task_records(groups):
     return [
         {
             "endpoint": spreadsheet_safe(g["endpoint"]),
+            "tag": spreadsheet_safe(g["tag"]),
             "model": spreadsheet_safe(g["model"]),
             "settings": spreadsheet_safe(g["settings"]),
             "task": spreadsheet_safe(task),
@@ -3843,9 +3859,10 @@ def set_param(params, key, value, conflict):
     params[key] = value
 
 
-def check_results_file(path):
+def check_results_file(path, tag=""):
     """Results are appended; refuse to mix rows into a file written with different columns. A file written by an
-    older version whose columns are all still in FIELDS is upgraded: rewritten with empty cells in the new ones."""
+    older version whose columns are all still in FIELDS is upgraded: rewritten with empty cells in the new ones,
+    except the tag (see upgrade_results_file)."""
     if not nonempty_file(path):
         return
     with open(path, newline="", encoding="utf-8") as f:
@@ -3861,7 +3878,7 @@ def check_results_file(path):
         sys.exit(f"cannot read {path}: {e}")
     if header != FIELDS:
         try:
-            upgrade_results_file(path)
+            upgrade_results_file(path, tag)
         except (OSError, ValueError, csv.Error) as e:
             sys.exit(f"cannot upgrade {path} to the current columns: {e}")
 
@@ -3871,16 +3888,19 @@ def upgradable_header(header):
     return len(set(header)) == len(header) and set(header) <= set(FIELDS)
 
 
-def upgrade_results_file(path):
-    """Rewrite a results file with the current columns, keeping every cell; columns it lacks stay empty. The
-    new file (a fresh temp file, never an existing path) replaces the old one only once it's complete; on any
-    error the old file is left as it was."""
+def upgrade_results_file(path, tag=""):
+    """Rewrite a results file with the current columns, keeping every cell; columns it lacks stay empty, except a
+    missing tag column: the file's name comes from the run's --tag, so its rows get that tag. The new file (a fresh
+    temp file, never an existing path) replaces the old one only once it's complete; on any error the old file is
+    left as it was."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".upgrade")
     try:
         with os.fdopen(fd, "w", newline="", encoding="utf-8") as dst, open(path, newline="", encoding="utf-8") as src:
             w = csv.DictWriter(dst, fieldnames=FIELDS, restval="")
             w.writeheader()
-            w.writerows(csv.DictReader(src))  # check_results_file read it first: every row fits the header
+            reader = csv.DictReader(src)  # check_results_file read it first: every row fits the header
+            fill = {"tag": tag} if "tag" not in (reader.fieldnames or ()) else {}
+            w.writerows(raw | fill for raw in reader)
         shutil.copymode(path, tmp)  # mkstemp creates the file readable by its owner only
         os.replace(tmp, path)
     except BaseException:
@@ -3997,7 +4017,7 @@ def output_paths(args, plan):
         for name in plan
     }
     for csv_path, _ in outputs.values():
-        check_results_file(csv_path)
+        check_results_file(csv_path, args.tag or "")
     return outputs
 
 

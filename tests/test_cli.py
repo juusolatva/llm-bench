@@ -172,7 +172,7 @@ def test_cli_summary_formats(monkeypatch, capsys, tmp_path):
     assert lines[1] == "endpoint: e"
     assert any(line.startswith("| m | 1/2 |") for line in lines)
     run_main(monkeypatch, "--summary", str(path), "--format", "csv", "--per-task")
-    assert capsys.readouterr().out.splitlines()[1:] == ["e,m,,py_a,python,1,1,1", "e,m,,py_b,python,1,0,0"]
+    assert capsys.readouterr().out.splitlines()[1:] == ["e,,m,,py_a,python,1,1,1", "e,,m,,py_b,python,1,0,0"]
 
 
 @pytest.mark.parametrize("args", [["--format", "csv"], ["--format", "table"], ["--per-task"]])
