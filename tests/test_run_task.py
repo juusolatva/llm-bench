@@ -1,6 +1,8 @@
 """run_task's handling of the sandbox's result (the final line, failure stages, ANSI codes), with run_cmd stubbed."""
 
 import json
+import re
+import time
 
 import pytest
 
@@ -139,27 +141,39 @@ def test_run_task_keeps_ansi_for_other_languages(monkeypatch, tmp_path):
 
 
 SOFT_NOTE = "[stopped: still running 5 s before the 60 s time limit for building and testing]"
+MARKER = "[soft stop 0123abcd]"
 
 
 @pytest.mark.parametrize(
     ("output", "rc", "stage", "fed_back"),
     [
-        # Stopped at the soft time limit: the stage is time_limit, and timeout's and Python's noise is dropped.
+        # Stopped at the soft time limit: the marker becomes the note, the stage is time_limit, and timeout's and
+        # Python's noise is dropped.
         (
             "$ 1\nFatal Python error: Aborted\n\nCurrent thread's C stack trace (most recent call first):\n"
             '  Binary file "/lib64/libc.so.6", at +0x19fb0 [0x7f]\n'
-            f"timeout: the monitored command dumped core\n\n{SOFT_NOTE}\n",
+            f"timeout: the monitored command dumped core\n\n{MARKER}\n",
             124,
             "time_limit",
             f"$ 1\nFatal Python error: Aborted\n\n\n{SOFT_NOTE}\n",
         ),
-        # A test that exits with timeout's status 124 on its own is an ordinary failure.
+        # timeout's line can follow a line that the stopped test didn't finish (libtest's "test name ... ").
+        (
+            f"$ 1\ntest t ... timeout: the monitored command dumped core\n\n{MARKER}\n",
+            124,
+            "time_limit",
+            f"$ 1\ntest t ... \n{SOFT_NOTE}\n",
+        ),
+        # A test that exits with timeout's status 124 on its own is an ordinary failure, and so is one that prints
+        # the note: only the attempt's own marker counts.
         ("$ 1\ntimeout: the monitored command dumped core\nFAIL\n", 124, "test", None),
+        (f"$ 1\n{SOFT_NOTE}\n[soft stop ffff]\n", 124, "test", None),
     ],
 )
 def test_run_task_soft_time_limit(monkeypatch, tmp_path, output, rc, stage, fed_back):
     rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"]]
     out = output.replace("$ 1", f"$ {rendered[1]}")
+    monkeypatch.setattr(llm_bench, "soft_stop", lambda lang: llm_bench.SoftStop("ABRT", 0, MARKER))
     monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, False))
     ok, _, got_stage, cmd, fail_out = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
     assert (ok, got_stage, cmd) == (False, stage, rendered[1])
@@ -171,27 +185,41 @@ def test_soft_limit_note_matches_the_constants():
 
 
 @pytest.mark.parametrize(("lang", "signal"), [("python", "ABRT"), ("c", "ABRT"), ("go", "QUIT")])
-def test_run_task_runs_the_test_command_under_timeout(monkeypatch, tmp_path, lang, signal):
-    """The last command runs under timeout with the language's signal; the build commands don't."""
+def test_soft_stop_per_attempt(monkeypatch, lang, signal):
+    """SOFT_LIMIT_MARGIN_S before the time limit counted from now, the language's signal, a fresh marker."""
+    monkeypatch.setattr(llm_bench.time, "time", lambda: 1000.0)
+    first, second = (llm_bench.soft_stop(llm_bench.LANGS[lang]) for _ in range(2))
+    assert first.signal == signal
+    assert first.deadline_us == (1000 + llm_bench.CMD_TIMEOUT_S - llm_bench.SOFT_LIMIT_MARGIN_S) * 1_000_000
+    assert re.fullmatch(r"\[soft stop [0-9a-f]{32}\]", first.marker)
+    assert first.marker != second.marker
+    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", llm_bench.SOFT_LIMIT_MARGIN_S)  # no room for a soft stop
+    assert llm_bench.soft_stop(llm_bench.LANGS[lang]) is None
+
+
+def test_run_task_runs_the_test_command_under_timeout(monkeypatch, tmp_path):
+    """The last command runs under timeout with the attempt's SoftStop; the build commands don't."""
     calls = []
+    monkeypatch.setattr(llm_bench, "soft_stop", lambda lang: llm_bench.SoftStop("QUIT", 5, MARKER))
     monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: calls.append(cmd) or llm_bench.CmdResult(1, "", False))
-    llm_bench.run_task({"lang": lang, "test": "harness"}, "code", tmp_path / "w")
+    llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
     script = calls[0][-1]
-    rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS[lang]["cmds"]]
-    assert f'timeout -s {signal} -k 2 "$soft" {rendered[-1]} || rc=$?' in script
+    rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"]]
+    assert f'timeout -s QUIT -k 2 "$((ms / 1000)).$(printf %03d $((ms % 1000)))" {rendered[-1]} || rc=$?' in script
     assert script.count("timeout -s") == 1
+    assert MARKER in script
+    assert "${" not in script  # systemd-run would expand it in the command line
 
 
-def test_echoing_script_without_room_for_a_soft_limit(monkeypatch):
-    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", llm_bench.SOFT_LIMIT_MARGIN_S)
+def test_echoing_script_without_a_soft_stop():
     assert llm_bench.echoing_script(["make", "./t"]) == "printf '%s\\n' '$ make'\nmake\nprintf '%s\\n' '$ ./t'\n./t"
 
 
-def run_script(monkeypatch, limit, rendered):
-    """echoing_script(rendered) run by bash on the host (trusted commands only) with CMD_TIMEOUT_S = limit: its
-    exit status and standard output."""
-    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", limit)
-    script = llm_bench.echoing_script(rendered)
+def run_script(rendered, seconds):
+    """echoing_script(rendered) with a soft stop in `seconds`, run by bash on the host (trusted commands only, in
+    the host's locale): its exit status and standard output."""
+    soft = llm_bench.SoftStop("ABRT", int((time.time() + seconds) * 1_000_000), MARKER)
+    script = llm_bench.echoing_script(rendered, soft)
     result = llm_bench.subprocess.run(["bash", "-ec", script], capture_output=True, text=True, timeout=60)
     return result.returncode, result.stdout
 
@@ -203,20 +231,17 @@ def run_script(monkeypatch, limit, rendered):
         ("bash -c \"trap '' ABRT; sleep 30\"", 137),  # ignores SIGABRT: SIGKILL 2 s later
     ],
 )
-def test_echoing_script_stops_the_test_command_at_the_soft_limit(monkeypatch, command, rc):
-    """The real script, with a 1 s soft limit (CMD_TIMEOUT_S 6): the command is stopped and the note printed."""
-    got_rc, out = run_script(monkeypatch, llm_bench.SOFT_LIMIT_MARGIN_S + 1, ["true", command])
+def test_echoing_script_stops_the_test_command_at_the_soft_limit(command, rc):
+    """The real script with a soft stop due now (it then waits the minimum 1 s): the command is stopped, and the
+    marker printed."""
+    got_rc, out = run_script(["true", command], 0)
     assert got_rc == rc
-    assert out.startswith(f"$ true\n$ {command}\n")
-    assert out.endswith(f"\n{llm_bench.soft_limit_note()}\n")
+    assert out == f"$ true\n$ {command}\n\n{MARKER}\n"
 
 
-def test_echoing_script_passes_the_exit_status_through(monkeypatch):
-    rc, out = run_script(monkeypatch, 60, ["true", "bash -c 'exit 124'"])
-    assert rc == 124
-    assert "stopped" not in out
-    rc, out = run_script(monkeypatch, 60, ["false", "true"])  # a failed build step ends the script (bash -e)
-    assert (rc, out) == (1, "$ false\n")
+def test_echoing_script_passes_the_exit_status_through():
+    assert run_script(["true", "bash -c 'exit 124'"], 60) == (124, "$ true\n$ bash -c 'exit 124'\n")  # no marker
+    assert run_script(["false", "true"], 60) == (1, "$ false\n")  # a failed build step ends the script (bash -e)
 
 
 def test_run_task_drops_the_abrt_noise_for_python(monkeypatch, tmp_path):

@@ -482,7 +482,7 @@ OTHER_THINK_RE = re.compile("|".join(re.escape(tag) for tag in OTHER_THINK_TAGS)
 # by a (required) tag and the end of the line ("Here: ```python"). Possessive quantifiers (*+, ++) and the
 # lookbehind keep matching linear on degenerate replies such as long runs of backticks or spaces. "(?<![^\n])"
 # is the start of a line (like "^" with re.MULTILINE, without an anchor in only one alternative).
-FENCE_OPEN_RE = re.compile(r"(?<![^\n])[ \t]*+(`{3,}+)[ \t]*+([\w+.-]*+)[^\n`]*+\n|(?<!`)(`{3,}+)([\w+-]++)[ \t]*+\n")
+FENCE_OPEN_RE = re.compile(r"(?<![^\n])[ \t]*+(`{3,}+)[ \t]*+([\w+.-]*+)[^\n`]*+\n|(?<!`)(`{3,}+)([\w+.-]++)[ \t]*+\n")
 # A closing fence: a run of 3+ backticks followed only by whitespace up to the end of the line.
 FENCE_CLOSE_RE = re.compile(r"(?<!`)(`{3,}+)[ \t]*+$", re.MULTILINE)
 FENCE_RUN_RE = re.compile(r"[ \t]*+(`++)")  # the backticks of an opening fence, from where FENCE_OPEN_RE matched
@@ -491,7 +491,7 @@ UNSAFE_NAME_RE = re.compile(r"[^\w.-]")
 # Lines a stop at the soft time limit adds that say nothing about the solution: timeout's note on the core dump and
 # the C stack (addresses in libpython) that Python 3.14's fault handler prints after the Python traceback.
 SOFT_STOP_NOISE_RE = re.compile(
-    r"^timeout: the monitored command dumped core\n|^Current thread's C stack trace \(most recent call first\):\n"
+    r"timeout: the monitored command dumped core\n|^Current thread's C stack trace \(most recent call first\):\n"
     r"(?:  Binary file [^\n]*\n)*",
     re.MULTILINE,
 )
@@ -1077,13 +1077,31 @@ def _tag_matches(tag, tags):
 
 
 def _dedented(text, start, code):
-    """code (a block starting at start in text) without up to as much leading whitespace on each line as its
-    opening fence has."""
-    width = FENCE_RUN_RE.match(text, start).start(1) - start
+    """code (a block starting at start in text) without up to as many columns of leading whitespace on each line as
+    its opening fence is indented, as in CommonMark (tab stops every 4 columns; a tab that reaches past them leaves
+    the rest as spaces)."""
+    fence = FENCE_RUN_RE.match(text, start)
+    width = _indent_columns(text[start : fence.start(1)], len(text))[0]
     if not width:
         return code
-    indent = re.compile(rf"^[ \t]{{1,{width}}}", re.MULTILINE)
-    return indent.sub("", code)
+    return "".join(_strip_columns(line, width) for line in code.splitlines(keepends=True))
+
+
+def _indent_columns(indent, limit):
+    """(column after the leading spaces and tabs of indent, their length), with columns counted up to limit."""
+    column = length = 0
+    for char in indent:
+        if char not in " \t" or column >= limit:
+            break
+        column = column + 1 if char == " " else column + 4 - column % 4
+        length += 1
+    return column, length
+
+
+def _strip_columns(line, width):
+    """line without its leading spaces and tabs up to column width."""
+    column, length = _indent_columns(line, width)
+    return " " * max(0, column - width) + line[length:]
 
 
 # This trusted launcher runs before bwrap, outside its hidden /sys. Verify that
@@ -1590,21 +1608,29 @@ def run_task(task, code, workdir):
     rendered = [shlex.join(cmd) for cmd in lang["cmds"]]
     # Build and execute in one sandbox so private compiler outputs persist only
     # for this attempt. Parent-owned source/transcript files are read-only inputs.
-    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered, lang.get("soft_signal", "ABRT"))], workdir)
-    if lang.get("strip_ansi"):
-        out = ANSI_RE.sub("", out)
-    if lang.get("drop_lines"):
-        out = re.sub(lang["drop_lines"], "", out)
+    soft = soft_stop(lang)
+    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered, soft)], workdir)
+    out, soft_stopped = cleaned_output(lang, out, soft)
     if rc == 0:
         if finished(out, rendered[-1], lang["final_line"]):
             return True, f"{out}\n[exit {rc}]", None, None, None
         out += "\n" + EARLY_EXIT_NOTE.format(final_line=lang["final_line"])
         return False, f"{out}\n[exit {rc}]", "test", rendered[-1], command_output(out, rendered[-1])
-    soft_stopped = soft_limit_note() in out
-    if soft_stopped:
-        out = SOFT_STOP_NOISE_RE.sub("", out)
     stage, index = failed_step(out, rendered, timed_out or soft_stopped)
     return False, f"{out}\n[exit {rc}]", stage, rendered[index], command_output(out, rendered[index])
+
+
+def cleaned_output(lang, out, soft):
+    """(out without the noise language spec lang drops, whether the SoftStop soft stopped the test command). After a
+    soft stop, its marker is replaced by soft_limit_note() and the stop's own noise (SOFT_STOP_NOISE_RE) dropped."""
+    if lang.get("strip_ansi"):
+        out = ANSI_RE.sub("", out)
+    if lang.get("drop_lines"):
+        out = re.sub(lang["drop_lines"], "", out)
+    soft_stopped = soft is not None and soft.marker in out
+    if soft_stopped:
+        out = SOFT_STOP_NOISE_RE.sub("", out.replace(soft.marker, soft_limit_note()))
+    return out, soft_stopped
 
 
 def write_fresh_dir(directory, files):
@@ -1616,24 +1642,45 @@ def write_fresh_dir(directory, files):
         (directory / name).write_text(content, encoding="utf-8")
 
 
-def echoing_script(rendered, soft_signal="ABRT"):
-    """A bash script that runs the rendered commands in order, printing "$ <command>" before each one. The last one
-    runs under `timeout`, which sends its process group SIG<soft_signal> SOFT_LIMIT_MARGIN_S before CMD_TIMEOUT_S
-    (and SIGKILL 2 s later), so it can print where it was before the sandbox kills it; the script then prints
-    soft_limit_note(). With a time limit too short for that, the last command runs like the others."""
+class SoftStop(NamedTuple):
+    """How echoing_script stops the test command before the hard time limit: the signal's name (ABRT), the deadline
+    in microseconds since the epoch, and the marker the script prints after stopping it. run_task makes the marker
+    unique per attempt, so a solution can't print it."""
+
+    signal: str
+    deadline_us: int
+    marker: str
+
+
+def soft_stop(lang):
+    """A SoftStop for an attempt in language spec lang starting now: SOFT_LIMIT_MARGIN_S before the sandbox's time
+    limit, which starts after this. None if the limit is too short for one."""
+    if CMD_TIMEOUT_S - SOFT_LIMIT_MARGIN_S < 1:
+        return None
+    deadline_us = int((time.time() + CMD_TIMEOUT_S - SOFT_LIMIT_MARGIN_S) * 1_000_000)
+    return SoftStop(lang.get("soft_signal", "ABRT"), deadline_us, f"[soft stop {uuid.uuid4().hex}]")
+
+
+def echoing_script(rendered, soft=None):
+    """A bash script that runs the rendered commands in order, printing "$ <command>" before each one. With a
+    SoftStop soft, the last one runs under `timeout`, which sends its process group SIG<soft.signal> at
+    soft.deadline_us (at least 1 s after it starts) and SIGKILL 2 s later, so it can print where it was before the
+    sandbox kills it; the script then prints soft.marker. The wall clock is the host's (EPOCHREALTIME, with either
+    decimal separator), so the sandbox's start-up time counts too."""
     *first, last = rendered
     lines = [line for r in first for line in (echo_line(r), r)]
-    deadline = CMD_TIMEOUT_S - SOFT_LIMIT_MARGIN_S
-    if deadline < 1:
+    if soft is None:
         return "\n".join([*lines, echo_line(last), last])
-    stopped = '{ [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$SECONDS" -ge ' + str(deadline) + " ]"
+    # No "${...}": systemd-run expands those in the command line (and --expand-environment=no needs systemd 254).
+    now = 'IFS=., read -r s us <<< "$EPOCHREALTIME"; now=$((s * 1000000 + 10#$us))'
+    stopped = f'{{ [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }} && [ "$now" -ge {soft.deadline_us} ]'
     return "\n".join(
         [
             *lines,
             echo_line(last),
-            f'soft=$(({deadline} - SECONDS)); [ "$soft" -ge 1 ] || soft=1',
-            f'rc=0; timeout -s {soft_signal} -k 2 "$soft" {last} || rc=$?',
-            f"if {stopped}; then printf '\\n%s\\n' {shlex.quote(soft_limit_note())}; fi",
+            f'{now}; ms=$((({soft.deadline_us} - now) / 1000)); [ "$ms" -ge 1000 ] || ms=1000',
+            f'rc=0; timeout -s {soft.signal} -k 2 "$((ms / 1000)).$(printf %03d $((ms % 1000)))" {last} || rc=$?',
+            f"{now}; if {stopped}; then printf '\\n%s\\n' {shlex.quote(soft.marker)}; fi",
             'exit "$rc"',
         ]
     )
@@ -1645,7 +1692,7 @@ def echo_line(rendered):
 
 
 def soft_limit_note():
-    """The line echoing_script prints after stopping the last command at the soft time limit."""
+    """The note that replaces a SoftStop's marker in the output (see run_task)."""
     return SOFT_LIMIT_NOTE.format(margin=SOFT_LIMIT_MARGIN_S, limit=CMD_TIMEOUT_S)
 
 

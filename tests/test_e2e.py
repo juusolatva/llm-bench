@@ -344,7 +344,8 @@ def test_time_limit_is_reported(monkeypatch, tmp_path, mock_server):
 
 def test_soft_time_limit_names_the_hanging_line(monkeypatch, tmp_path, mock_server):
     """A hang is stopped SOFT_LIMIT_MARGIN_S before the limit, and Python's fault handler names the solution's line."""
-    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", llm_bench.SOFT_LIMIT_MARGIN_S + 3)
+    # A 6 s soft limit, so even a loaded host has the solution in its loop by then.
+    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", llm_bench.SOFT_LIMIT_MARGIN_S + 6)
     hang = "```python\ndef parse_duration(s):\n    while True:\n        pass\n```"
     s = mock_server(replies=[hang])
     run(monkeypatch, tmp_path, f"m={s.url}", "--task", "py_parse_duration", "--attempts", "1")

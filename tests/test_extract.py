@@ -277,3 +277,21 @@ def test_extract_code_accepts_a_file_name_tag(tag, lang):
     assert llm_bench.extract_code(text, lang) == full
     other = f"```notes.txt\n{full}```\n```{lang}\nint f(void);\n```\n"  # another extension doesn't count
     assert llm_bench.extract_code(other, lang) == "int f(void);\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("  ```python\n\tx = 1\n    y = 2\n  ```", "  x = 1\n  y = 2\n"),  # a tab past the indent leaves spaces
+        ("\t```python\n\t\tx = 1\n  y\n```", "\tx = 1\ny\n"),  # a tabbed fence is indented 4 columns
+    ],
+)
+def test_extract_code_removes_the_fence_indentation_in_columns(text, want):
+    """Indentation is counted in columns with tab stops every 4, as in CommonMark, not in characters."""
+    assert llm_bench.extract_code(text, "python") == want
+
+
+def test_extract_code_accepts_a_file_name_tag_after_text():
+    full = "def f():\n    return 42\n" * 3
+    text = f"Here: ```solution.py\n{full}```\n```python\nf()\n```"
+    assert llm_bench.extract_code(text, "python") == full
