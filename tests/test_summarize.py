@@ -256,3 +256,11 @@ def test_summarize_throughput_mixes_old_rows_without_usage_seconds():
 def test_summarize_throughput_unknown_when_no_tokens_were_generated():
     (g,) = llm_bench.summarize([row("py_a", 0, completion_tokens=0, seconds=3.0, usage_seconds=3.0)])[0]
     assert g["tps"] is None
+
+
+def test_summarize_replaces_sandbox_errors_like_request_errors():
+    # A trial whose sandbox failed is rerun by --resume, and the rerun takes its place.
+    error = row("py_a", 0, run_id=RUN1, finish_reason="sandbox_error", fail_stage="sandbox")
+    (g,) = llm_bench.summarize([error, row("py_a", 1, run_id=RUN2)])[0]
+    assert (g["pass"], g["trials"], g["retried"]) == (1.0, [1], 1)
+    assert not llm_bench.is_finished(error)

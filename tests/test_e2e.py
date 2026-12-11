@@ -435,3 +435,28 @@ def test_asm_exit_syscall_fails_the_case(tmp_path):
     assert (passed, stage, cmd) == (False, "test", "./t"), log
     assert "the process ended before the function returned (exit system call?)" in out
     assert "harness: all checks passed" not in out
+
+
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("bwrap_command", "bwrap: Unknown option --llm-bench-no-such-option"),
+        ("sandbox_command", "Unknown assignment: LLMBenchNoSuchProperty=1"),
+    ],
+)
+def test_sandbox_that_fails_to_start_is_not_the_solutions_failure(monkeypatch, tmp_path, command, error):
+    """A sandbox that fails before the script starts (bwrap or systemd-run given an option they don't know) gets the
+    stage "sandbox", whose output is the sandbox's own, not the solution's."""
+    real = getattr(llm_bench, command)
+    bad = {"bwrap_command": "--llm-bench-no-such-option", "sandbox_command": "--property=LLMBenchNoSuchProperty=1"}
+
+    def broken(*args):
+        program, *rest = real(*args)
+        return [program, bad[command], *rest]
+
+    monkeypatch.setattr(llm_bench, command, broken)
+    passed, _, stage, cmd, out = llm_bench.run_task(
+        builtin_task("py_parse_duration"), "def parse_duration(s):\n    return 0\n", tmp_path / "w"
+    )
+    assert (passed, stage, cmd) == (False, "sandbox", None)
+    assert error in out

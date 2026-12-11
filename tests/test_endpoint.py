@@ -458,3 +458,63 @@ def test_rows_record_the_tag(mock_server, tmp_path, tag, recorded):
     (row,) = run_endpoint(s, tmp_path, tasks=TASKS[:1], tag=tag)
     assert row["tag"] == recorded
     assert read_csv(tmp_path / "results.csv")[0]["tag"] == recorded
+
+
+def sandbox_fails_for(*names):
+    """A check_reply stub: the sandbox fails for the tasks named, and the others pass."""
+
+    def check_reply(task, text, adir):
+        adir.mkdir(parents=True)
+        if task["name"] in names:
+            return False, "sandbox", None, "bwrap: setting up uid map: Permission denied"
+        return True, None, None, None
+
+    return check_reply
+
+
+def test_sandbox_error_ends_the_trial_without_feedback(mock_server, tmp_path, monkeypatch, capsys):
+    # A sandbox that failed says nothing about the solution: no feedback, and --resume runs the trial again.
+    s = mock_server(replies=["```python\nx = 1\n```"] * 3)
+    monkeypatch.setattr(llm_bench, "check_reply", sandbox_fails_for("py_t0"))
+    checks = []
+    monkeypatch.setattr(llm_bench, "sandbox_problem", lambda: checks.append(1))  # None: the failure was transient
+    rows = run_endpoint(s, tmp_path, tasks=TASKS[:2], attempts=3)
+    got = [(r["task"], r["passed"], r["attempts"], r["finish_reason"], r["fail_stage"]) for r in rows]
+    assert got == [("py_t0", 0, 1, "sandbox_error", "sandbox"), ("py_t1", 1, 1, "stop", None)]
+    assert len(s.requests) == 2  # no second attempt for py_t0
+    assert len(checks) == 1  # the sandbox was checked once, after the failure
+    err = capsys.readouterr().err
+    assert "m/test/model/py_t0: the sandbox failed, not the solution:\nbwrap: setting up uid map" in err
+    monkeypatch.setattr(llm_bench, "check_reply", sandbox_fails_for())
+    rows = run_endpoint(s, tmp_path, tasks=TASKS[:2], resume=True)
+    assert [(r["task"], r["repeat"], r["passed"]) for r in rows] == [("py_t0", 2, 1)]
+
+
+def test_broken_sandbox_stops_the_endpoint(mock_server, tmp_path, monkeypatch, capsys):
+    s = mock_server(models=["a", "b"], replies=["```python\nx = 1\n```"] * 4)
+    monkeypatch.setattr(llm_bench, "check_reply", sandbox_fails_for(*(t["name"] for t in TASKS)))
+    monkeypatch.setattr(llm_bench, "sandbox_problem", lambda: "Failed to connect to bus: No such file or directory")
+    rows = run_endpoint(s, tmp_path, models=["a", "b"], tasks=TASKS[:2])
+    assert [(r["model"], r["task"], r["finish_reason"]) for r in rows] == [("a", "py_t0", "sandbox_error")]
+    assert len(s.requests) == 1  # the other trials, and model b, are left for --resume
+    assert {p["model"] for p in s.probes} == {"a"}
+    err = capsys.readouterr().err
+    assert "m: the sandbox stopped working:\nFailed to connect to bus" in err
+    assert "stopping this endpoint; the trials it didn't run have no rows" in err
+
+
+def test_interrupted_sandbox_check_is_not_reported_as_broken(mock_server, tmp_path, monkeypatch, capsys):
+    # Ctrl-C during the check after a sandbox failure stops the check's sandbox too: that's an interruption.
+    s, stop = mock_server(replies=["```python\nx = 1\n```"] * 2), threading.Event()
+    monkeypatch.setattr(llm_bench, "check_reply", sandbox_fails_for("py_t0"))
+
+    def sandbox_problem():
+        stop.set()
+        return "interrupted: no new sandbox starts"
+
+    monkeypatch.setattr(llm_bench, "sandbox_problem", sandbox_problem)
+    rows = []
+    llm_bench.run_endpoint(endpoint(s, tmp_path), llm_bench.Run(opts(), TASKS[:2], rows, stop))
+    assert [(r["task"], r["finish_reason"]) for r in rows] == [("py_t0", "sandbox_error")]
+    assert len(s.requests) == 1
+    assert "stopped working" not in capsys.readouterr().err

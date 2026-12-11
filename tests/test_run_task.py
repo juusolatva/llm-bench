@@ -73,8 +73,16 @@ def test_command_output_finds_a_marker_with_crlf():
 @pytest.mark.parametrize(
     ("output", "rc", "timed_out", "stage", "index", "fed_back"),
     [
-        ("", 1, False, "build", 0, ""),  # no marker printed yet: the first command is blamed
         ("$ 0\nerror\n", 1, False, "build", 0, "$ 0\nerror\n"),
+        # Once the script started, output that looks like the sandbox's is the solution's.
+        (
+            "$ 0\nbwrap: Creating new namespace failed\n",
+            1,
+            False,
+            "build",
+            0,
+            "$ 0\nbwrap: Creating new namespace failed\n",
+        ),
         # The feedback starts at the failing command: the build's warnings aren't part of it.
         ("$ 0\nwarning: unused\n$ 1\nFAIL\n", 1, False, "test", 1, "$ 1\nFAIL\n"),
         ("$ 0\n$ 1\n", -9, True, "time_limit", 1, "$ 1\n"),
@@ -96,6 +104,28 @@ def test_run_task_failure_stage(monkeypatch, tmp_path, output, rc, timed_out, st
     assert (ok, got_stage, cmd, fail_out) == (False, stage, rendered[index], expand(fed_back))
     assert log == f"{out}\n[exit {rc}]"
     assert not (tmp_path / "w" / "stale").exists()  # the work directory starts empty
+
+
+@pytest.mark.parametrize(
+    ("rc", "out", "timed_out"),
+    [
+        (1, "", False),
+        (1, "Failed to start transient service unit: Unit llm-bench-x.service already exists.\n", False),
+        (1, "bwrap: Creating new namespace failed: No space left on device\n", False),
+        (-1, "sandbox failed: [Errno 11] Resource temporarily unavailable", False),  # run_cmd's own failures
+        (-1, "sandbox failed: Command '...' timed out after 70 seconds", True),  # systemd didn't stop it
+        (-1, "sandbox requires bwrap, systemd-run and systemctl; refusing host execution", False),
+        # Only the exact line of the first command counts: the solution's code runs only after it.
+        (1, "$ gcc -o t solution.c\n", False),
+    ],
+)
+def test_run_task_reports_a_sandbox_that_never_started_the_script(monkeypatch, tmp_path, rc, out, timed_out):
+    """Without the script's first "$ cmd" line none of the solution's code ran: the stage is "sandbox", not a
+    failure of the solution (nor time_limit), with no failing command and the sandbox's output."""
+    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, timed_out))
+    ok, log, stage, cmd, fail_out = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
+    assert (ok, stage, cmd, fail_out) == (False, "sandbox", None, out)
+    assert log == f"{out}\n[exit {rc}]"
 
 
 def test_ts_tsconfig_extra():
@@ -172,12 +202,13 @@ MARKER = "[soft stop 0123abcd]"
 )
 def test_run_task_soft_time_limit(monkeypatch, tmp_path, output, rc, stage, fed_back):
     rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"]]
-    out = output.replace("$ 1", f"$ {rendered[1]}")
+    test_out = output.replace("$ 1", f"$ {rendered[1]}")
+    out = f"$ {rendered[0]}\n{test_out}"
     monkeypatch.setattr(llm_bench, "soft_stop", lambda lang: llm_bench.SoftStop("ABRT", 0, MARKER))
     monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, False))
     ok, _, got_stage, cmd, fail_out = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
     assert (ok, got_stage, cmd) == (False, stage, rendered[1])
-    assert fail_out == (out if fed_back is None else fed_back.replace("$ 1", f"$ {rendered[1]}"))
+    assert fail_out == (test_out if fed_back is None else fed_back.replace("$ 1", f"$ {rendered[1]}"))
 
 
 def test_soft_limit_note_matches_the_constants():

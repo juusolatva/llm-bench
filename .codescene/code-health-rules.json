@@ -1,5 +1,5 @@
 {
-  "usage": "Code Health rules for this repository. Tests: pytest passes fixtures (monkeypatch, tmp_path, capsys, mock_server, ...) and parametrize values as function arguments, so a test's argument count says nothing about its design; tests/ allows up to 8. Everything else keeps CodeScene's defaults.",
+  "usage": "Code Health rules for this repository. Tests: pytest passes fixtures (monkeypatch, tmp_path, capsys, mock_server, ...) and parametrize values as function arguments, so a test's argument count says nothing about its design; tests/ allows up to 8. llm_bench.py: the benchmark is one standard-library script by design (see AGENTS.md), so its file-size alert is at 6000 lines of code instead of 3000 (the critical alert stays at 6000). Everything else keeps CodeScene's defaults.",
   "rule_sets": [
     {
       "matching_content_path": "tests/**",
@@ -7,6 +7,15 @@
         {
           "name": "function_max_arguments",
           "value": 8
+        }
+      ]
+    },
+    {
+      "matching_content_path": "llm_bench.py",
+      "thresholds": [
+        {
+          "name": "file_lines_of_code_for_alert",
+          "value": 6000
         }
       ]
     }
