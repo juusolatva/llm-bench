@@ -51,7 +51,7 @@ from typing import NamedTuple
 # --- CONFIGURATION ---
 # Part of every row's config hash: bump it whenever a change can change results (prompting, feedback,
 # code extraction, build/test handling), so rows from different versions are never mixed.
-BENCH_VERSION = "0.7.0"
+BENCH_VERSION = "0.8.0"
 # Defaults for the command-line options (see --help).
 DEFAULT_TIMEOUT_S = 1800  # per request: ~max tokens / slowest model's tok/s (at long context) + load time
 # The largest that fits a 32k context: with DEFAULT_ATTEMPTS, context_needed() is 32768 (a ~9k-token worst-case prompt
@@ -84,6 +84,11 @@ CONTEXT_TOLERANCE = 0.95  # reported prompt tokens below this share of the expec
 CONTEXT_CHECK_MARGIN = 0.02
 FEEDBACK_CHARS = 6000  # max characters of failing build/test output sent back to the model
 CMD_TIMEOUT_S = 60
+# The test command gets a signal (SIGABRT, or its language's "soft_signal") this long before CMD_TIMEOUT_S (see
+# echoing_script), so a program that hangs can still say where it was: a Python traceback (PYTHONFAULTHANDLER), a
+# sanitizer stack (ASAN_OPTIONS) or a Go goroutine dump. It gets 2 s more to exit before SIGKILL.
+SOFT_LIMIT_MARGIN_S = 5
+SOFT_LIMIT_NOTE = "[stopped: still running {margin} s before the {limit} s time limit for building and testing]"
 SANDBOX_MEMORY_BYTES = 2 * 1024**3
 SANDBOX_TASKS = 128
 SANDBOX_TMP_BYTES = 512 * 1024**2
@@ -232,6 +237,8 @@ LANGS = {
         "tags": ("python", "py", "python3"),
         "cmds": [["python3", "test_solution.py"]],
         "final_line": HARNESS_FINAL_LINE,
+        # Fedora's abrt hook prints this on every uncaught exception, because the sandbox hides /etc: noise.
+        "drop_lines": r"(?m)^Can't open '/etc/abrt/plugins/python3\.conf': No such file or directory\n",
     },
     "c": {
         "prefix": "c",
@@ -284,7 +291,7 @@ LANGS = {
                 "t",
                 "test.rs",
             ],
-            ["./t"],
+            ["./t", "--test-threads=1"],  # so a hang's output names the running test
         ],
         "final_line": "test result: ok.",
     },
@@ -298,6 +305,9 @@ LANGS = {
         # the goroutines (the blocked solution line), well before the sandbox's 60 s limit kills it silently.
         # -vet: the same checks with every supported go (see GO_VET).
         "cmds": [["go", "test", "-race", "-count=1", "-timeout=40s", f"-vet={GO_VET}"]],
+        # The go command ignores SIGQUIT and leaves it to the test binary, which dumps its goroutines; on SIGABRT
+        # both would dump theirs at once (see echoing_script).
+        "soft_signal": "QUIT",
         "final_line": HARNESS_FINAL_LINE,
     },
     "ts": {
@@ -472,12 +482,19 @@ OTHER_THINK_RE = re.compile("|".join(re.escape(tag) for tag in OTHER_THINK_TAGS)
 # by a (required) tag and the end of the line ("Here: ```python"). Possessive quantifiers (*+, ++) and the
 # lookbehind keep matching linear on degenerate replies such as long runs of backticks or spaces. "(?<![^\n])"
 # is the start of a line (like "^" with re.MULTILINE, without an anchor in only one alternative).
-FENCE_OPEN_RE = re.compile(r"(?<![^\n])[ \t]*+(`{3,}+)[ \t]*+([\w+-]*+)[^\n`]*+\n|(?<!`)(`{3,}+)([\w+-]++)[ \t]*+\n")
+FENCE_OPEN_RE = re.compile(r"(?<![^\n])[ \t]*+(`{3,}+)[ \t]*+([\w+.-]*+)[^\n`]*+\n|(?<!`)(`{3,}+)([\w+-]++)[ \t]*+\n")
 # A closing fence: a run of 3+ backticks followed only by whitespace up to the end of the line.
 FENCE_CLOSE_RE = re.compile(r"(?<!`)(`{3,}+)[ \t]*+$", re.MULTILINE)
 FENCE_RUN_RE = re.compile(r"[ \t]*+(`++)")  # the backticks of an opening fence, from where FENCE_OPEN_RE matched
 VL_RE = re.compile(r"(?<![a-z0-9])vl(?![a-z0-9])")
 UNSAFE_NAME_RE = re.compile(r"[^\w.-]")
+# Lines a stop at the soft time limit adds that say nothing about the solution: timeout's note on the core dump and
+# the C stack (addresses in libpython) that Python 3.14's fault handler prints after the Python traceback.
+SOFT_STOP_NOISE_RE = re.compile(
+    r"^timeout: the monitored command dumped core\n|^Current thread's C stack trace \(most recent call first\):\n"
+    r"(?:  Binary file [^\n]*\n)*",
+    re.MULTILINE,
+)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")  # terminal color/style sequences (CSI)
 
 
@@ -1040,16 +1057,33 @@ def extract_code(text, lang=None):
     blocks if none is tagged so). The last candidate wins, which is the fixed version when a reply quotes the
     original code first, unless it's less than half as long as the longest one: then it's a usage example or
     a snippet after the full file, and the longest (the last of equally long ones) wins. A reply without a
-    fenced block is taken as code."""
+    fenced block is taken as code. A tag can be a file name (```solution.c), whose extension counts, and a block
+    loses the indentation of its opening fence (a fence indented inside a list), as in CommonMark."""
     text = strip_think(text)
     blocks = _code_blocks(text)
     if not blocks:
         return text
     tags = LANGS[lang]["tags"] if lang else ()
-    candidates = [code for _, _, tag, code in blocks if tag.lower() in tags] or [code for _, _, _, code in blocks]
+    tagged_codes = [(tag.lower(), _dedented(text, start, code)) for start, _, tag, code in blocks]
+    candidates = [code for tag, code in tagged_codes if _tag_matches(tag, tags)] or [c for _, c in tagged_codes]
     longest = max(reversed(candidates), key=lambda code: len(code.strip()))
     last = candidates[-1]
     return last if 2 * len(last.strip()) >= len(longest.strip()) else longest
+
+
+def _tag_matches(tag, tags):
+    """Whether a block's lowercase tag is one of tags, or a file name whose extension is."""
+    return tag in tags or tag.rpartition(".")[2] in tags
+
+
+def _dedented(text, start, code):
+    """code (a block starting at start in text) without up to as much leading whitespace on each line as its
+    opening fence has."""
+    width = FENCE_RUN_RE.match(text, start).start(1) - start
+    if not width:
+        return code
+    indent = re.compile(rf"^[ \t]{{1,{width}}}", re.MULTILINE)
+    return indent.sub("", code)
 
 
 # This trusted launcher runs before bwrap, outside its hidden /sys. Verify that
@@ -1273,6 +1307,9 @@ def sandbox_env(go_cache_mounted):
         "GOSUMDB": "off",
         "GOTOOLCHAIN": "local",
         "GOMAXPROCS": "2",
+        # A program stopped at the soft time limit (SIGABRT, see echoing_script) prints where it was.
+        "PYTHONFAULTHANDLER": "1",
+        "ASAN_OPTIONS": "handle_abort=1:dump_registers=0",
     }
 
 
@@ -1514,8 +1551,8 @@ def feedback(stage, cmd, out):
         )
     if stage == "time_limit":
         head = (
-            f"Your solution was stopped because building and testing it exceeded the {CMD_TIMEOUT_S} s "
-            f"time limit. Output of `{cmd}` before it was stopped:"
+            f"Your solution was stopped because building and testing it took too long (the time limit is "
+            f"{CMD_TIMEOUT_S} s). Output of `{cmd}` before it was stopped:"
         )
     else:
         head = f"Your solution failed. Output of `{cmd}`:"
@@ -1546,21 +1583,27 @@ def run_task(task, code, workdir):
     Returns (passed, log, fail_stage, failing command, its output); the last three are None on success.
     Passing needs exit status 0 and the language's final line from the last command (see finished()).
     fail_stage is "build" (a command before the last failed), "test" (the last command failed, or exited with
-    status 0 without the final line) or "time_limit" (the sandbox was killed at CMD_TIMEOUT_S)."""
+    status 0 without the final line) or "time_limit" (the last command was stopped at the soft time limit, or the
+    sandbox was killed at CMD_TIMEOUT_S)."""
     lang = LANGS[task["lang"]]
     write_fresh_dir(workdir, {lang["sol"]: code, lang["test"]: task["test"], **lang.get("extra", {})})
     rendered = [shlex.join(cmd) for cmd in lang["cmds"]]
     # Build and execute in one sandbox so private compiler outputs persist only
     # for this attempt. Parent-owned source/transcript files are read-only inputs.
-    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered)], workdir)
+    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered, lang.get("soft_signal", "ABRT"))], workdir)
     if lang.get("strip_ansi"):
         out = ANSI_RE.sub("", out)
+    if lang.get("drop_lines"):
+        out = re.sub(lang["drop_lines"], "", out)
     if rc == 0:
         if finished(out, rendered[-1], lang["final_line"]):
             return True, f"{out}\n[exit {rc}]", None, None, None
         out += "\n" + EARLY_EXIT_NOTE.format(final_line=lang["final_line"])
         return False, f"{out}\n[exit {rc}]", "test", rendered[-1], command_output(out, rendered[-1])
-    stage, index = failed_step(out, rendered, timed_out)
+    soft_stopped = soft_limit_note() in out
+    if soft_stopped:
+        out = SOFT_STOP_NOISE_RE.sub("", out)
+    stage, index = failed_step(out, rendered, timed_out or soft_stopped)
     return False, f"{out}\n[exit {rc}]", stage, rendered[index], command_output(out, rendered[index])
 
 
@@ -1573,9 +1616,37 @@ def write_fresh_dir(directory, files):
         (directory / name).write_text(content, encoding="utf-8")
 
 
-def echoing_script(rendered):
-    """A bash script that runs the rendered commands in order, printing "$ <command>" before each one."""
-    return "\n".join(line for r in rendered for line in ("printf '%s\\n' " + shlex.quote(f"$ {r}"), r))
+def echoing_script(rendered, soft_signal="ABRT"):
+    """A bash script that runs the rendered commands in order, printing "$ <command>" before each one. The last one
+    runs under `timeout`, which sends its process group SIG<soft_signal> SOFT_LIMIT_MARGIN_S before CMD_TIMEOUT_S
+    (and SIGKILL 2 s later), so it can print where it was before the sandbox kills it; the script then prints
+    soft_limit_note(). With a time limit too short for that, the last command runs like the others."""
+    *first, last = rendered
+    lines = [line for r in first for line in (echo_line(r), r)]
+    deadline = CMD_TIMEOUT_S - SOFT_LIMIT_MARGIN_S
+    if deadline < 1:
+        return "\n".join([*lines, echo_line(last), last])
+    stopped = '{ [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$SECONDS" -ge ' + str(deadline) + " ]"
+    return "\n".join(
+        [
+            *lines,
+            echo_line(last),
+            f'soft=$(({deadline} - SECONDS)); [ "$soft" -ge 1 ] || soft=1',
+            f'rc=0; timeout -s {soft_signal} -k 2 "$soft" {last} || rc=$?',
+            f"if {stopped}; then printf '\\n%s\\n' {shlex.quote(soft_limit_note())}; fi",
+            'exit "$rc"',
+        ]
+    )
+
+
+def echo_line(rendered):
+    """The script line that prints the "$ <command>" marker for the rendered command."""
+    return "printf '%s\\n' " + shlex.quote(f"$ {rendered}")
+
+
+def soft_limit_note():
+    """The line echoing_script prints after stopping the last command at the soft time limit."""
+    return SOFT_LIMIT_NOTE.format(margin=SOFT_LIMIT_MARGIN_S, limit=CMD_TIMEOUT_S)
 
 
 def failed_step(out, rendered, timed_out):
@@ -1775,6 +1846,7 @@ def check_tools_found(needed):
 def needed_tools(langs):
     """The commands the languages' builds and tests run (not the ./programs they build) and the tools they use."""
     needed = {cmd[0] for lang in langs for cmd in LANGS[lang]["cmds"] if not cmd[0].startswith("./")}
+    needed |= {"timeout"} if langs else set()  # echoing_script runs the test command under it
     return needed | {tool for lang in langs for tool in LANGS[lang].get("tools", ())}
 
 

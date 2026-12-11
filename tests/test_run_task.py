@@ -136,3 +136,94 @@ def test_run_task_keeps_ansi_for_other_languages(monkeypatch, tmp_path):
         llm_bench.run_task({"lang": "c", "test": "h"}, "code", tmp_path / "w")[4]
         == f"$ {rendered[1]}\n\x1b[1mFAIL\x1b[0m\n"
     )
+
+
+SOFT_NOTE = "[stopped: still running 5 s before the 60 s time limit for building and testing]"
+
+
+@pytest.mark.parametrize(
+    ("output", "rc", "stage", "fed_back"),
+    [
+        # Stopped at the soft time limit: the stage is time_limit, and timeout's and Python's noise is dropped.
+        (
+            "$ 1\nFatal Python error: Aborted\n\nCurrent thread's C stack trace (most recent call first):\n"
+            '  Binary file "/lib64/libc.so.6", at +0x19fb0 [0x7f]\n'
+            f"timeout: the monitored command dumped core\n\n{SOFT_NOTE}\n",
+            124,
+            "time_limit",
+            f"$ 1\nFatal Python error: Aborted\n\n\n{SOFT_NOTE}\n",
+        ),
+        # A test that exits with timeout's status 124 on its own is an ordinary failure.
+        ("$ 1\ntimeout: the monitored command dumped core\nFAIL\n", 124, "test", None),
+    ],
+)
+def test_run_task_soft_time_limit(monkeypatch, tmp_path, output, rc, stage, fed_back):
+    rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"]]
+    out = output.replace("$ 1", f"$ {rendered[1]}")
+    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, False))
+    ok, _, got_stage, cmd, fail_out = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
+    assert (ok, got_stage, cmd) == (False, stage, rendered[1])
+    assert fail_out == (out if fed_back is None else fed_back.replace("$ 1", f"$ {rendered[1]}"))
+
+
+def test_soft_limit_note_matches_the_constants():
+    assert llm_bench.soft_limit_note() == SOFT_NOTE
+
+
+@pytest.mark.parametrize(("lang", "signal"), [("python", "ABRT"), ("c", "ABRT"), ("go", "QUIT")])
+def test_run_task_runs_the_test_command_under_timeout(monkeypatch, tmp_path, lang, signal):
+    """The last command runs under timeout with the language's signal; the build commands don't."""
+    calls = []
+    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: calls.append(cmd) or llm_bench.CmdResult(1, "", False))
+    llm_bench.run_task({"lang": lang, "test": "harness"}, "code", tmp_path / "w")
+    script = calls[0][-1]
+    rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS[lang]["cmds"]]
+    assert f'timeout -s {signal} -k 2 "$soft" {rendered[-1]} || rc=$?' in script
+    assert script.count("timeout -s") == 1
+
+
+def test_echoing_script_without_room_for_a_soft_limit(monkeypatch):
+    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", llm_bench.SOFT_LIMIT_MARGIN_S)
+    assert llm_bench.echoing_script(["make", "./t"]) == "printf '%s\\n' '$ make'\nmake\nprintf '%s\\n' '$ ./t'\n./t"
+
+
+def run_script(monkeypatch, limit, rendered):
+    """echoing_script(rendered) run by bash on the host (trusted commands only) with CMD_TIMEOUT_S = limit: its
+    exit status and standard output."""
+    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", limit)
+    script = llm_bench.echoing_script(rendered)
+    result = llm_bench.subprocess.run(["bash", "-ec", script], capture_output=True, text=True, timeout=60)
+    return result.returncode, result.stdout
+
+
+@pytest.mark.parametrize(
+    ("command", "rc"),
+    [
+        ("sleep 30", 124),  # stopped by SIGABRT
+        ("bash -c \"trap '' ABRT; sleep 30\"", 137),  # ignores SIGABRT: SIGKILL 2 s later
+    ],
+)
+def test_echoing_script_stops_the_test_command_at_the_soft_limit(monkeypatch, command, rc):
+    """The real script, with a 1 s soft limit (CMD_TIMEOUT_S 6): the command is stopped and the note printed."""
+    got_rc, out = run_script(monkeypatch, llm_bench.SOFT_LIMIT_MARGIN_S + 1, ["true", command])
+    assert got_rc == rc
+    assert out.startswith(f"$ true\n$ {command}\n")
+    assert out.endswith(f"\n{llm_bench.soft_limit_note()}\n")
+
+
+def test_echoing_script_passes_the_exit_status_through(monkeypatch):
+    rc, out = run_script(monkeypatch, 60, ["true", "bash -c 'exit 124'"])
+    assert rc == 124
+    assert "stopped" not in out
+    rc, out = run_script(monkeypatch, 60, ["false", "true"])  # a failed build step ends the script (bash -e)
+    assert (rc, out) == (1, "$ false\n")
+
+
+def test_run_task_drops_the_abrt_noise_for_python(monkeypatch, tmp_path):
+    noise = "Can't open '/etc/abrt/plugins/python3.conf': No such file or directory\n"
+    out = f"$ python3 test_solution.py\n{noise}Traceback (most recent call last):\nKeyError: 'x'\n"
+    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(1, out, False))
+    _, log, _, _, fail_out = llm_bench.run_task({"lang": "python", "test": "harness"}, "code", tmp_path / "w")
+    assert noise not in fail_out
+    assert noise not in log
+    assert "KeyError: 'x'" in fail_out
