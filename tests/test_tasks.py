@@ -34,6 +34,22 @@ def test_ts_prompts_share_the_rules_block():
     assert next(iter(ts_rules)).startswith("Write the code in `solution.ts`.")
 
 
+@pytest.mark.parametrize(
+    ("lang", "level", "flag"),
+    [
+        ("c", "C17", "-std=gnu17"),
+        ("cpp", "C++17", "-std=c++17"),
+        ("rust", "edition 2021", "2021"),
+        ("ts", "ES2023", None),
+    ],
+)
+def test_prompts_state_the_language_level(lang, level, flag):
+    """The build enforces a language level, so every prompt of the language names it; the flag in LANGS matches."""
+    assert all(level in t["prompt"] for t in BUILTIN_TASKS if t["lang"] == lang)
+    if flag:
+        assert flag in llm_bench.LANGS[lang]["cmds"][0]
+
+
 def test_go_prompts_state_the_module_version():
     """Go prompts end with the same paragraph, which states the go.mod version LANGS writes (it gates newer language
     features and standard-library APIs), so the prompts and go.mod can't drift apart."""

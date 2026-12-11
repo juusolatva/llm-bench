@@ -1,4 +1,4 @@
-Write C code for solution.c (no main) implementing:
+Write C17 code for solution.c (compiled with `gcc -std=gnu17`, no main) implementing:
 
 ```c
 #include <stddef.h>

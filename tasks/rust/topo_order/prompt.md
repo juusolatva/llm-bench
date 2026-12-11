@@ -1,4 +1,4 @@
-Write Rust code for the library file lib.rs (no main, no tests) with:
+Write Rust code (edition 2021) for the library file lib.rs (no main, no tests) with:
 
 ```rust
 pub fn topo_order(n: usize, edges: &[(usize, usize)]) -> Result<Vec<usize>, String>

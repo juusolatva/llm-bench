@@ -3,7 +3,7 @@ export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # shown FILE: the first 2000 bytes of FILE shell-quoted, so control characters (CR, ESC) are visible.
-shown() { printf '%q' "$(head -c 2000 "$1")"; }
+shown() { local s; s=$(head -c 2000 "$1"; printf x); printf '%q' "${s%x}"; }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 # Interpreters other than Bash and awk are replaced by stubs that come first on PATH: running one fails the
@@ -66,6 +66,11 @@ put a/src/main.c 'int main(void) { return 0; }\n'
 put b/src/main.c 'int main(void) { return 0; }\n'
 put a/src/util.c 'int f(void) { return 1; }\n'
 put b/src/util.c 'int f(void) { return 2; }\n'
+# "lib.txt" sorts before "lib/x" as a whole path ("." is 0x2e, "/" is 0x2f), the reverse of a directory-wise order.
+put a/lib.txt 'v1\n'
+put b/lib.txt 'v2\n'
+put a/lib/x 'v1\n'
+put b/lib/x 'v2\n'
 put a/src/lib.c 'lib\n'
 put b/src/lib.h 'lib\n'
 mkdir 'b/empty dir'
@@ -74,9 +79,9 @@ case1="bash solution.sh in a directory with these entries (PATH: CONTENTS; b/sam
 bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
 rc=$?
 ran_interpreter "$case1"
-[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
+[ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(shown "$T/err"), stdout: $(shown "$T/out")); the status of a script is that of its last command"
 printf '%s\n' 'only in a: -flag.txt' 'differ: .env' 'only in b: .hidden/cfg' 'differ: changed.txt' 'differ: eol.txt' \
-    "only in b: it's new.txt" 'only in a: old dir/sub/y.txt' 'only in a: old dir/x.txt' 'only in a: only a.txt' \
+    "only in b: it's new.txt" 'differ: lib.txt' 'differ: lib/x' 'only in a: old dir/sub/y.txt' 'only in a: old dir/x.txt' 'only in a: only a.txt' \
     'only in a: src/lib.c' 'only in b: src/lib.h' 'differ: src/util.c' > "$T/want"
 cmp -s "$T/want" "$T/out" || { diff "$T/want" "$T/out" >&2; fail "$case1 -- wrong output (diff above: < want, > got)"; }
 
@@ -94,6 +99,6 @@ case2="bash solution.sh in a directory with these entries (PATH: CONTENTS; b/sam
 bash "$SOL" > "$T/out" 2> "$T/err" < /dev/null
 rc=$?
 ran_interpreter "$case2"
-[ "$rc" -eq 0 ] || fail "$case2 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
+[ "$rc" -eq 0 ] || fail "$case2 -- exit status $rc, want 0 (stderr: $(shown "$T/err"), stdout: $(shown "$T/out")); the status of a script is that of its last command"
 [ ! -s "$T/out" ] || fail "$case2 -- printed $(shown "$T/out"), want no output (no differences)"
 echo 'harness: all checks passed'

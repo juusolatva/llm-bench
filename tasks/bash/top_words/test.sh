@@ -2,16 +2,18 @@ set -u
 export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-# check FILE NAME [any-exit]: run the solution on FILE and compare its output with $T/want; NAME is the file
-# name shown in messages. The exit status must be 0 unless the third argument is "any-exit". The prompt states
-# no exit status; inputs with fewer than 3 words accept any status (e.g. from grep finding no match).
+# check FILE NAME: run the solution on FILE and compare its output with $T/want; NAME is the file name shown in
+# messages. The exit status must be 0.
 check() {
     bash "$SOL" "$1" > "$T/out" 2> "$T/err" < /dev/null
     local rc=$?
-    [ "${3-}" = any-exit ] && rc=0
     if [ "$rc" -ne 0 ] || ! cmp -s "$T/out" "$T/want"; then
         printf '===== input file "%s":\n' "$2" >&2; cat "$1" >&2; printf '===== end of input\n' >&2
-        [ "$rc" -eq 0 ] || fail "bash solution.sh '$2': exit status $rc, want 0 (stderr: $(cat "$T/err"))"
+        if [ "$rc" -ne 0 ]; then
+            local note=
+            ! cmp -s "$T/out" "$T/want" || note=" -- the output was right, but the status of a script is that of its last command"
+            fail "bash solution.sh '$2': exit status $rc, want 0 (stderr: $(cat "$T/err"))$note"
+        fi
         diff "$T/want" "$T/out" >&2
         fail "bash solution.sh '$2': wrong output (diff above: < want, > got; stderr: $(cat "$T/err"))"
     fi
@@ -43,13 +45,13 @@ check "$T/leading" "leading"
 
 printf ' 123 !?\n\n4.5\n' > "$T/no letters"
 : > "$T/want"
-check "$T/no letters" "no letters" any-exit
+check "$T/no letters" "no letters"
 
 printf 'b a b\n' > "$T/two"
 printf '%s\n' '2 b' '1 a' > "$T/want"
-check "$T/two" "two" any-exit
+check "$T/two" "two"
 
 : > "$T/empty"
 : > "$T/want"
-check "$T/empty" "empty" any-exit
+check "$T/empty" "empty"
 echo 'harness: all checks passed'

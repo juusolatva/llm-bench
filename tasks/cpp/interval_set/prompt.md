@@ -10,6 +10,6 @@ public:
 };
 ```
 
-- A default-constructed IntervalSet is empty. add and remove do nothing when lo >= hi.
+- A default-constructed IntervalSet is empty. lo and hi can be any long values, including LONG_MIN and LONG_MAX. add and remove do nothing when lo >= hi.
 - intervals() returns the set as half-open [lo, hi) pairs sorted by lo, with no two pairs overlapping or touching: after add(1, 3) and add(3, 5) it returns {{1, 5}}.
 - contains must run in O(log n), and add and remove in O(log n) plus O(1) per stored interval they merge or delete, where n is the number of stored intervals.

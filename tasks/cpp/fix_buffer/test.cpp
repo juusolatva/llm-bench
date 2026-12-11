@@ -22,7 +22,8 @@ static void harness_on_death(void) {
                    "never freed (its stack above shows where)\n", stderr);
         return;
     }
-    std::fprintf(stderr, "the sanitizer stopped the program during, or while the harness checked the result of: %s\n", harness_doing);
+    std::fprintf(stderr, "the sanitizer stopped the program during, while the harness checked the result of, or at the end of the "
+                 "block that began with: %s\n", harness_doing);
 }
 
 // Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports, such as memcpy

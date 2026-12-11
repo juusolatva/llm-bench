@@ -44,6 +44,13 @@ mod harness_tests {
     /// Runs topo_order(n, edges) in a thread and waits at most 5 s for it, so a solution that hangs or is slow fails
     /// with a message that names the call instead of running into the sandbox's time limit. what describes the edges.
     fn harness_call(n: usize, edges: Vec<(usize, usize)>, what: &str) -> Result<Vec<usize>, String> {
+        if n >= 1000 {
+            // A stack overflow aborts the process without naming the call, so say which large call is running
+            // (stderr directly: libtest keeps a test's own output until the test ends).
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "harness: calling topo_order({}, {}) on a thread with the default 2 MiB stack \
+                (a stack overflow right after this line means recursion that is too deep for this input)", n, what);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(topo_order(n, &edges));

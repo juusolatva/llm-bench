@@ -3,7 +3,7 @@ export LC_ALL=C
 SOL="$PWD/solution.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # shown FILE: the first 2000 bytes of FILE shell-quoted, so control characters (CR, ESC) are visible.
-shown() { printf '%q' "$(head -c 2000 "$1")"; }
+shown() { local s; s=$(head -c 2000 "$1"; printf x); printf '%q' "${s%x}"; }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 # Interpreters other than Bash and awk are replaced by stubs that come first on PATH: running one fails the
@@ -32,11 +32,16 @@ W="$T/work"
 mkdir "$W" && cd "$W" || exit 1
 # put PATH CONTENT: create a file (and its directories); CONTENT is a printf %b string.
 put() { mkdir -p -- "$(dirname -- "$1")" && printf '%b' "$2" > "$1"; }
-# The files under the current directory, one per line as "PATH: CONTENTS" (contents shell-quoted).
+# The files and symbolic links under the current directory, one per line as "PATH: CONTENTS" (contents
+# shell-quoted) or "PATH -> TARGET".
 describe() {
-    find . -type f | sort | while IFS= read -r f; do
-        c=$(cat -- "$f"; printf x)
-        printf '\n  %s: %q' "$f" "${c%x}"
+    find . \( -type f -o -type l \) | sort | while IFS= read -r f; do
+        if [ -L "$f" ]; then
+            printf '\n  %s -> %s' "$f" "$(readlink -- "$f")"
+        else
+            c=$(cat -- "$f"; printf x)
+            printf '\n  %s: %q' "$f" "${c%x}"
+        fi
     done
 }
 # run CASE WANT...: run the solution in $W and compare its output with the WANT lines.
@@ -65,8 +70,12 @@ put "src/it's here.txt" 'quoted name, config.yaml inside\n'
 put src/upper.txt 'CONFIG.YAML is not the same\n'
 put src/tail.txt 'last line names config.yaml'
 put config.yaml 'port: 8080\n'
-run "bash solution.sh in a directory with these files (PATH: CONTENTS):$(describe)
-" ./.env ./.github/workflows/ci.yml ./app.py './docs/setup guide.md' ./node_modules.txt ./src/-v.txt "./src/it's here.txt" ./src/tail.txt
+put src/twice.txt 'config.yaml here\nand config.yaml again\n'
+ln -s app.py link.py
+ln -s docs linkdir
+ln -s missing.txt dangling
+run "bash solution.sh in a directory with these files and symbolic links (PATH: CONTENTS or -> TARGET):$(describe)
+" ./.env ./.github/workflows/ci.yml ./app.py './docs/setup guide.md' ./node_modules.txt ./src/-v.txt "./src/it's here.txt" ./src/tail.txt ./src/twice.txt
 
 rm -rf "$W" && mkdir "$W" && cd "$W" || exit 1
 put notes.txt 'config_yaml\n'

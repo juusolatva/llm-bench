@@ -1,6 +1,7 @@
 """End-to-end tests against a mock server. They run model "output" in the real sandbox."""
 
 import csv
+import re
 import shlex
 import signal
 import socket
@@ -352,7 +353,7 @@ def test_soft_time_limit_names_the_hanging_line(monkeypatch, tmp_path, mock_serv
     (row,) = read_rows(tmp_path / "results_m.csv")
     assert row["fail_stage"] == "time_limit"
     log = (trial_dir(tmp_path / f"runs/m/{MODEL_DIR}/py_parse_duration") / "attempt_1/log.txt").read_text()
-    assert 'File "/work/solution.py", line 3 in parse_duration' in log
+    assert re.search(r'File "/work/solution\.py", line [23] in parse_duration', log)  # the loop's line, either one
     assert llm_bench.soft_limit_note() in log
     assert "[killed:" not in log
     assert "Binary file" not in log

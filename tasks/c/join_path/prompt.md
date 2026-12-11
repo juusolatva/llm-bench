@@ -1,4 +1,4 @@
-Write C code for solution.c (no main) implementing:
+Write C17 code for solution.c (compiled with `gcc -std=gnu17`, no main) implementing:
 
 ```c
 char *join_path(const char *a, const char *b);
