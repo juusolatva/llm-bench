@@ -273,6 +273,13 @@ def test_check_sandbox_exits_when_the_sandbox_fails(monkeypatch):
         llm_bench.check_sandbox()
 
 
+def test_sandbox_problem_is_none_when_the_sandbox_works(monkeypatch):
+    calls = []
+    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: calls.append(cmd) or llm_bench.CmdResult(0, "", False))
+    assert llm_bench.sandbox_problem() is None
+    assert calls == [["/usr/bin/true"]]
+
+
 def go_cache_run_cmd(results, cache_writes=False):
     """A run_cmd stub for prepare_go_cache: answers the warm-up and the probe from `results` in order, and records
     each call's command and writable cache."""

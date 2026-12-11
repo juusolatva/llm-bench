@@ -1458,12 +1458,22 @@ def run_cmd(cmd, cwd, timeout=None, go_cache_rw=None):
     return CmdResult(rc, text, timed_out)
 
 
-def check_sandbox():
-    """Fail before contacting endpoints if namespaces or resource limits do not work."""
+def sandbox_problem():
+    """None if a trivial command runs in the sandbox (namespaces and resource limits work), else its output."""
     with tempfile.TemporaryDirectory(prefix="llm-sandbox-check-") as directory:
         rc, out, _ = run_cmd(["/usr/bin/true"], Path(directory))
-    if rc != 0:
-        sys.exit(f"sandbox unavailable; refusing to run generated code:\n{out}")
+    return None if rc == 0 else out
+
+
+class SandboxUnavailable(Exception):
+    """The sandbox stopped working during the run: the endpoint stops, leaving the trials it didn't run without rows."""
+
+
+def check_sandbox():
+    """Fail before contacting endpoints if namespaces or resource limits do not work."""
+    problem = sandbox_problem()
+    if problem is not None:
+        sys.exit(f"sandbox unavailable; refusing to run generated code:\n{problem}")
 
 
 def check_ts_sandbox(tasks):
@@ -1601,8 +1611,10 @@ def run_task(task, code, workdir):
     Returns (passed, log, fail_stage, failing command, its output); the last three are None on success.
     Passing needs exit status 0 and the language's final line from the last command (see finished()).
     fail_stage is "build" (a command before the last failed), "test" (the last command failed, or exited with
-    status 0 without the final line) or "time_limit" (the last command was stopped at the soft time limit, or the
-    sandbox was killed at CMD_TIMEOUT_S)."""
+    status 0 without the final line), "time_limit" (the last command was stopped at the soft time limit, or the
+    sandbox was killed at CMD_TIMEOUT_S) or "sandbox" (the sandbox failed before the script printed its first
+    "$ cmd" line, so before any of the solution's code ran: not the solution's failure; the failing command is None
+    and the output is the sandbox's)."""
     lang = LANGS[task["lang"]]
     write_fresh_dir(workdir, {lang["sol"]: code, lang["test"]: task["test"], **lang.get("extra", {})})
     rendered = [shlex.join(cmd) for cmd in lang["cmds"]]
@@ -1610,6 +1622,8 @@ def run_task(task, code, workdir):
     # for this attempt. Parent-owned source/transcript files are read-only inputs.
     soft = soft_stop(lang)
     rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered, soft)], workdir)
+    if f"$ {rendered[0]}" not in out.splitlines():  # the solution can't remove a line already written to the pipe
+        return False, f"{out}\n[exit {rc}]", "sandbox", None, out
     out, soft_stopped = cleaned_output(lang, out, soft)
     if rc == 0:
         if finished(out, rendered[-1], lang["final_line"]):
@@ -2465,6 +2479,10 @@ class Trial:
         if self.client.stop.is_set():  # Ctrl-C may have stopped its sandbox: the result says nothing about the solution
             raise Interrupted
         self.result["fail_stage"] = stage
+        if stage == "sandbox":  # nor does a sandbox that failed: no feedback, and --resume runs the trial again
+            log(f"{self.client.label}: the sandbox failed, not the solution:\n{clip(fail_out, 2000)}", err=True)
+            self.result["finish_reason"] = "sandbox_error"
+            return False
         if passed:
             self.result["passed"], self.result["passed_on"] = 1, attempt
             return False
@@ -2861,9 +2879,9 @@ TOKEN_FIELDS = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 
 FLOAT_FIELDS = ("seconds", "load_seconds")
 # Number columns that are empty when unknown, also in rows from before the column existed.
 OPTIONAL_FLOAT_FIELDS = ("usage_seconds", "prompt_seconds", "pp_tok_per_s")
-# Trials with these finish reasons failed for reasons outside the model's reply; --resume runs them again (apart from
-# trials skipped by --max-length-finishes, see is_finished).
-RETRY_FINISHES = ("bad_response", "disconnected", "wrong_model", "skipped")
+# Trials with these finish reasons failed for reasons outside the model's reply (sandbox_error: the sandbox failed);
+# --resume runs them again (apart from trials skipped by --max-length-finishes, see is_finished).
+RETRY_FINISHES = ("bad_response", "disconnected", "wrong_model", "skipped", "sandbox_error")
 
 
 def token_count(cell, empty):
@@ -3053,8 +3071,8 @@ class EndpointRun:
         ]
 
     def run_models(self):
-        """Run every model's trials. A server that stays unreachable, a failed --before-model command or Ctrl-C
-        stops the endpoint."""
+        """Run every model's trials. A server that stays unreachable, a failed --before-model command, a sandbox that
+        stopped working or Ctrl-C stops the endpoint."""
         dirs = model_dirs(self.endpoint.models)
         try:
             for model in self.endpoint.models:
@@ -3065,6 +3083,12 @@ class EndpointRun:
             log(
                 f"{e}\n{self.name}: stopping this endpoint; the trials it didn't run have no rows, so --resume runs "
                 "them once the command works",
+                err=True,
+            )
+        except SandboxUnavailable as e:
+            log(
+                f"{self.name}: the sandbox stopped working:\n{clip(str(e), 2000)}\n{self.name}: stopping this "
+                "endpoint; the trials it didn't run have no rows, so --resume runs them once the sandbox works",
                 err=True,
             )
         except Interrupted:
@@ -3105,6 +3129,17 @@ class EndpointRun:
             model_errors = model_errors + 1 if is_model_error(finish) else 0
             length_finishes += finish == "length"
             self.record(client.model, task, result, model_info)
+            if finish == "sandbox_error":
+                self.require_sandbox()
+
+    def require_sandbox(self):
+        """After a trial's sandbox failed: raise SandboxUnavailable unless a trivial command runs in the sandbox again
+        (the failure was transient), so a broken sandbox doesn't cost a request for every trial left."""
+        problem = sandbox_problem()
+        if self.stop.is_set():  # Ctrl-C stops the check's sandbox too
+            raise Interrupted
+        if problem is not None:
+            raise SandboxUnavailable(problem)
 
     def skip_reason(self, model_errors, length_finishes, finish):
         """Why to skip the model's remaining trials, as skip_rest's (why, finish reason, fail stage), or None.
