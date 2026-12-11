@@ -238,12 +238,12 @@ static void harness_run(int (*body)(const void *), const void *ctx, int limit_s,
     }
 }
 
-/* Writes "{1, 2, 3}" for the first n bytes of a (at most 24, then "..."). */
+/* Writes "{1, 2, 3}" for the first n bytes of a (at most 33, then "..."). */
 __attribute__((unused)) static void harness_fmt_bytes(char *buf, size_t size, const unsigned char *a, size_t n) {
     size_t len = (size_t)snprintf(buf, size, "{");
-    for (size_t i = 0; i < n && i < 24 && len < size; i++)
+    for (size_t i = 0; i < n && i < 33 && len < size; i++)
         len += (size_t)snprintf(buf + len, size - len, "%s%u", i ? ", " : "", a[i]);
-    if (len < size) snprintf(buf + len, size - len, "%s}", n > 24 ? ", ..." : "");
+    if (len < size) snprintf(buf + len, size - len, "%s}", n > 33 ? ", ..." : "");
 }
 
 static void harness_init(void) {
@@ -313,7 +313,7 @@ static int harness_sa_limit(size_t n) {
 
 static void harness_sa(const unsigned char *src, size_t n, int where, unsigned threshold, uint64_t junk) {
     harness_sa_case c = {src, n, where, junk | threshold};
-    char bytes[200], rdx[80] = "";
+    char bytes[300], rdx[80] = "";
     if (where == HARNESS_NULL) snprintf(bytes, sizeof bytes, "NULL");
     else if (where == HARNESS_INACCESSIBLE) snprintf(bytes, sizeof bytes, "(pointer into an inaccessible page)");
     else if (!src) snprintf(bytes, sizeof bytes, "{255, 128, 255, 128, ...} (%s)", harness_where(where));

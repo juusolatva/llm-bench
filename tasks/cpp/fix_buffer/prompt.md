@@ -1,4 +1,4 @@
-Copying or assigning a Buffer from this solution.hpp crashes the program. Fix the class so that copies are independent deep copies, copy assignment works (including self-assignment), and moving a Buffer transfers ownership of its memory without copying the data (a moved-from Buffer has size() 0). Keep the existing public interface. Reply with the complete fixed solution.hpp.
+Copying or assigning a Buffer from this C++17 header solution.hpp crashes the program. Fix the class so that copies are independent deep copies, copy assignment works (including self-assignment), and moving a Buffer transfers ownership of its memory without copying the data (a moved-from Buffer has size() 0). A moved-from Buffer must stay valid: it can be destroyed, copied, and assigned to or from. Keep the existing public interface. Reply with the complete fixed solution.hpp.
 
 ```cpp
 #pragma once

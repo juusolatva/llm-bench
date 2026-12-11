@@ -385,9 +385,9 @@ uint64_t harness_less_check(uint64_t x, uint64_t y) {
     }
     int result = harness_ss_order == HARNESS_ASC ? harness_ss_key(x) < harness_ss_key(y)
                                                  : harness_ss_key(x) > harness_ss_key(y);
-    static const uint32_t trues[3] = {1, 0xffffffffu, 0x100};
+    static const uint32_t trues[5] = {1, 0xffffffffu, 0x100, 0x10000, 0x80000000u};
     uint64_t junk = (0xa5a5a5a5u ^ (uint32_t)call) | 1;
-    return junk << 32 | (result ? trues[call % 3] : 0);
+    return junk << 32 | (result ? trues[call % 5] : 0);
 }
 
 static int harness_ss_cmp_asc(const void *p, const void *q) {

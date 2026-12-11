@@ -33,8 +33,9 @@ class harness_Run {
 
   /** withOnCount false: the options leave out the optional onCount. */
   constructor(withOnCount = true) {
-    const options: BroadcasterOptions = { maxBufferedBytes: 100, drainTimeoutMs: 1000 };
-    if (withOnCount) options.onCount = (n) => this.counts.push(n);
+    const options: BroadcasterOptions = withOnCount
+      ? { maxBufferedBytes: 100, drainTimeoutMs: 1000, onCount: (n: number) => this.counts.push(n) }
+      : { maxBufferedBytes: 100, drainTimeoutMs: 1000 };
     const shown = withOnCount ? "maxBufferedBytes: 100, drainTimeoutMs: 1000, onCount" : "maxBufferedBytes: 100, drainTimeoutMs: 1000";
     this.steps = [`new Broadcaster({ ${shown} })`];
     try {

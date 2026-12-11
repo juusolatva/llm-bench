@@ -1,4 +1,4 @@
-This dynamic int array in solution.c crashes and corrupts memory. Fix all bugs without changing the struct or the function signatures, and reply with the complete fixed solution.c. iv_remove_at must return -1 when i is out of range.
+This dynamic int array in solution.c (C17, compiled with `gcc -std=gnu17`) crashes and corrupts memory. Fix all bugs without changing the struct or the function signatures, and reply with the complete fixed solution.c. iv_remove_at must return -1 when i is out of range.
 
 ```c
 #include <stdlib.h>

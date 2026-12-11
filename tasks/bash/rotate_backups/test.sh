@@ -32,25 +32,33 @@ setup() {
     mk '2023-01-01' 'd/notes.bak.txt'
     mk '2023-01-01' 'd/xbak'
     mk '2020-01-01' 'd/sub/old.bak'
+    mkdir 'd/new dir.bak'
+    mk '2024-01-05' 'd/new dir.bak/inner.bak'
+    touch -d '2024-01-05' 'd/new dir.bak'
 }
 files="DIR d containing 'db 1.bak' (modified 2024-01-03), 'db 2.bak' (2024-01-01), 'db 3.bak' (2024-01-04), \
-'db 4.bak' (2024-01-02), 'notes.txt', 'notes.bak.txt', 'xbak' (each 2023-01-01) and 'sub/old.bak' (2020-01-01), \
-each file containing its own name"
+'db 4.bak' (2024-01-02), 'notes.txt', 'notes.bak.txt', 'xbak' (each 2023-01-01), 'sub/old.bak' (2020-01-01) and \
+a directory 'new dir.bak' (2024-01-05) holding 'inner.bak' (2024-01-05), each file containing its own name"
 listing() { (cd d && find . -type f | sort); }
+# snapshot: every file under d with its modification time, to tell a touched file from an untouched one.
+snapshot() { (cd d && find . -type f -printf '%p\t%T@\n' | sort); }
 
 setup
+snapshot > before
 bash "$SOL" d 2 > out 2> err < /dev/null || fail "bash solution.sh d 2 with $files: exit status $?, want 0 (stderr: $(cat err))"
-printf '%s\n' './db 1.bak' './db 3.bak' './notes.bak.txt' './notes.txt' './sub/old.bak' './xbak' > want
+printf '%s\n' './db 1.bak' './db 3.bak' './new dir.bak/inner.bak' './notes.bak.txt' './notes.txt' './sub/old.bak' './xbak' > want
 listing > got
 cmp -s got want || { diff want got >&2; fail "bash solution.sh d 2 with $files: wrong files left in d (diff above: < want, > got)"; }
 untouched "bash solution.sh d 2 with $files" d
+snapshot > after
+[ -z "$(comm -13 before after)" ] || fail "bash solution.sh d 2 with $files: changed the modification time of kept files: $(comm -13 before after | cut -f1 | paste -sd ' ' -); want them left untouched"
 sort out > got
 printf '%s\n' 'd/db 2.bak' 'd/db 4.bak' > want
 cmp -s got want || { diff want got >&2; fail "bash solution.sh d 2 with $files: wrong deleted paths printed, sorted here (diff above: < want, > got)"; }
 
 setup
 bash "$SOL" d 0 > out 2> err < /dev/null || fail "bash solution.sh d 0 with $files: exit status $?, want 0 (stderr: $(cat err))"
-printf '%s\n' './notes.bak.txt' './notes.txt' './sub/old.bak' './xbak' > want
+printf '%s\n' './new dir.bak/inner.bak' './notes.bak.txt' './notes.txt' './sub/old.bak' './xbak' > want
 listing > got
 cmp -s got want || { diff want got >&2; fail "bash solution.sh d 0 with $files: wrong files left in d, want every .bak directly in d deleted (diff above: < want, > got)"; }
 untouched "bash solution.sh d 0 with $files" d
@@ -89,6 +97,7 @@ cmp -s got want || { diff want got >&2; fail "bash solution.sh 'no bak' 2 with $
 untouched "bash solution.sh 'no bak' 2 with $nobak" 'no bak'
 
 setup
+listing > pristine
 # usage_error ARG...: the solution must reject these arguments with exit status 1 and a message on stderr.
 usage_error() {
     local shown='with no arguments ' rc
@@ -97,6 +106,8 @@ usage_error() {
     rc=$?
     [ "$rc" -eq 1 ] || fail "bash solution.sh ${shown}(wrong usage; d is a directory, d/notes.txt a file, nodir does not exist): exit status $rc, want 1"
     [ -s err ] || fail "bash solution.sh ${shown}(wrong usage): no error message on stderr"
+    listing > got
+    cmp -s got pristine || { diff pristine got >&2; fail "bash solution.sh ${shown}(wrong usage) deleted files in d (diff above: < want, > got)"; }
 }
 usage_error
 usage_error d
@@ -107,8 +118,4 @@ usage_error d 1x
 usage_error d ''
 usage_error nodir 1
 usage_error d/notes.txt 1
-listing > got
-setup
-listing > want
-cmp -s got want || { diff want got >&2; fail "wrong usage (no arguments; d; d 1 x; d -1; d abc; d 1x; d ''; nodir 1; d/notes.txt 1) deleted files in d (diff above: < want, > got)"; }
 echo 'harness: all checks passed'

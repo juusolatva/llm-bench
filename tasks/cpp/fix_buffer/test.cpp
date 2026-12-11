@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <dlfcn.h>
 // Weak, so the harness still links where dlopen needs -ldl (glibc < 2.34); it then skips the libubsan step.
+// Both are checked: ASan's runtime has its own dlopen, so dlopen can resolve where dlsym doesn't.
 #pragma weak dlopen
 #pragma weak dlsym
 #include <sanitizer/common_interface_defs.h>
@@ -22,14 +23,15 @@ static void harness_on_death(void) {
                    "never freed (its stack above shows where)\n", stderr);
         return;
     }
-    std::fprintf(stderr, "the sanitizer stopped the program during, or while the harness checked the result of: %s\n", harness_doing);
+    std::fprintf(stderr, "the sanitizer stopped the program during, while the harness checked the result of, or at the end of the "
+                 "block that began with: %s\n", harness_doing);
 }
 
 // Install cb as the sanitizers' death callback. libubsan keeps its own copy of it (for UBSan reports, such as memcpy
 // from a null pointer), so it is set there too.
 static void harness_set_death_callback(void (*cb)()) {
     __sanitizer_set_death_callback(cb);
-    void* ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : nullptr;
+    void* ub = dlopen && dlsym ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : nullptr;
     auto set = ub ? reinterpret_cast<void (*)(void (*)())>(dlsym(ub, "__sanitizer_set_death_callback")) : nullptr;
     if (set) set(cb);
 }
