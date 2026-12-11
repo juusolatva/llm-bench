@@ -336,10 +336,26 @@ def test_time_limit_is_reported(monkeypatch, tmp_path, mock_server):
     (row,) = read_rows(tmp_path / "results_m.csv")
     assert row["fail_stage"] == "test"  # the last attempt failed normally
     first = s.requests[1]["messages"][-1]["content"]
-    assert "exceeded the 3 s time limit" in first
-    assert "[killed:" in first
+    assert "the time limit is 3 s" in first
+    assert "[killed:" in first  # too short a limit for the soft stop: the sandbox kills the test
     log = (trial_dir(tmp_path / f"runs/m/{MODEL_DIR}/py_parse_duration") / "attempt_1/log.txt").read_text()
     assert "[killed: exceeded the 3 s time limit" in log
+
+
+def test_soft_time_limit_names_the_hanging_line(monkeypatch, tmp_path, mock_server):
+    """A hang is stopped SOFT_LIMIT_MARGIN_S before the limit, and Python's fault handler names the solution's line."""
+    # A 6 s soft limit, so even a loaded host has the solution in its loop by then.
+    monkeypatch.setattr(llm_bench, "CMD_TIMEOUT_S", llm_bench.SOFT_LIMIT_MARGIN_S + 6)
+    hang = "```python\ndef parse_duration(s):\n    while True:\n        pass\n```"
+    s = mock_server(replies=[hang])
+    run(monkeypatch, tmp_path, f"m={s.url}", "--task", "py_parse_duration", "--attempts", "1")
+    (row,) = read_rows(tmp_path / "results_m.csv")
+    assert row["fail_stage"] == "time_limit"
+    log = (trial_dir(tmp_path / f"runs/m/{MODEL_DIR}/py_parse_duration") / "attempt_1/log.txt").read_text()
+    assert 'File "/work/solution.py", line 3 in parse_duration' in log
+    assert llm_bench.soft_limit_note() in log
+    assert "[killed:" not in log
+    assert "Binary file" not in log
 
 
 def test_rerun_appends_and_tag_separates_transcripts(monkeypatch, tmp_path, mock_server):

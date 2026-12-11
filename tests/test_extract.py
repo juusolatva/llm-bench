@@ -130,7 +130,7 @@ def test_extract_code_mixes_loose_and_strict_blocks():
 def test_extract_code_fence_details():
     # Info strings after the tag, indented fences and backticks inside the code.
     text = "  ```python title=solution.py\n  s = '```'\n  ```"
-    assert llm_bench.extract_code(text, "python") == "  s = '```'\n"
+    assert llm_bench.extract_code(text, "python") == "s = '```'\n"  # without the fence's indentation
     assert llm_bench.extract_code("```cpp\n```", "cpp") == ""
 
 
@@ -252,3 +252,46 @@ def test_extract_code_prefers_the_asm_block():
     reply = "The C side:\n```c\nuint64_t sum_above(const uint8_t *a, size_t n, uint8_t t);\n```\n"
     for tag in ("asm", "gas", "x86-64", "s"):
         assert llm_bench.extract_code(reply + f"```{tag}\n.globl sum_above\n```\n", "asm") == ".globl sum_above\n"
+
+
+def test_extract_code_removes_the_fence_indentation():
+    """A block fenced inside a list loses the indentation of its opening fence, as in CommonMark: lines indented
+    further keep the rest, and lines indented less lose what they have."""
+    text = "1. The fix:\n\n   ```python\n   def f():\n       return 1\n  x = 2\n   ```\n"
+    assert llm_bench.extract_code(text, "python") == "def f():\n    return 1\nx = 2\n"
+    tabbed = "-\t```c\n\tint x;\n\t```\n"  # the fence isn't at the start of the line: nothing to remove
+    assert llm_bench.extract_code(tabbed, "c") == "\tint x;\n"
+    glued = "Here: ```python\n  s = 1\n```"  # a fence after text on its line has no indentation
+    assert llm_bench.extract_code(glued, "python") == "  s = 1\n"
+
+
+@pytest.mark.parametrize(
+    ("tag", "lang"),
+    [("solution.c", "c"), ("solution.hpp", "cpp"), ("lib.rs", "rust"), ("solution.py", "python"), ("x.sh", "bash")],
+)
+def test_extract_code_accepts_a_file_name_tag(tag, lang):
+    """A block tagged with a file name counts as tagged when its extension is one of the language's tags, so it
+    beats a short block tagged with the language (a quoted prototype) in the same reply."""
+    full = "int f(void) {\n    return 42;\n}\n" * 3
+    text = f"```{tag}\n{full}```\nThe prototype:\n```{lang}\nint f(void);\n```\n"
+    assert llm_bench.extract_code(text, lang) == full
+    other = f"```notes.txt\n{full}```\n```{lang}\nint f(void);\n```\n"  # another extension doesn't count
+    assert llm_bench.extract_code(other, lang) == "int f(void);\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("  ```python\n\tx = 1\n    y = 2\n  ```", "  x = 1\n  y = 2\n"),  # a tab past the indent leaves spaces
+        ("\t```python\n\t\tx = 1\n  y\n```", "\tx = 1\ny\n"),  # a tabbed fence is indented 4 columns
+    ],
+)
+def test_extract_code_removes_the_fence_indentation_in_columns(text, want):
+    """Indentation is counted in columns with tab stops every 4, as in CommonMark, not in characters."""
+    assert llm_bench.extract_code(text, "python") == want
+
+
+def test_extract_code_accepts_a_file_name_tag_after_text():
+    full = "def f():\n    return 42\n" * 3
+    text = f"Here: ```solution.py\n{full}```\n```python\nf()\n```"
+    assert llm_bench.extract_code(text, "python") == full

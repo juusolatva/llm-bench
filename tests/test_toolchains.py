@@ -258,6 +258,7 @@ def test_sandbox_tool_rejects_links_out_of_the_mounts(monkeypatch, tmp_path):
 def test_check_toolchains_explains_tools_linked_out_of_the_mounts(monkeypatch, tmp_path):
     bin_dir = fake_sandbox_dirs(monkeypatch, tmp_path)
     make_tool(bin_dir / "go", tmp_path / "opt/go/bin/go")
+    make_tool(bin_dir / "timeout")
     with pytest.raises(SystemExit, match=r"missing toolchains on PATH: go\ngo: .* resolves to .*opt/go/bin/go, which"):
         llm_bench.check_toolchains([{"lang": "go"}])
 
@@ -373,3 +374,9 @@ def test_go_vet_checks_the_standard_library_version():
     assert len(vet) == 1
     assert "stdversion" in vet[0].split(",")
     assert llm_bench.GO_MIN >= (1, 23)  # the first go whose vet has stdversion
+
+
+def test_needed_tools_include_timeout():
+    """echoing_script runs every language's test command under timeout."""
+    assert "timeout" in llm_bench.needed_tools({"python"})
+    assert llm_bench.needed_tools(set()) == set()
