@@ -1,4 +1,4 @@
-Write a Bash script solution.sh (POSIX awk is fine) that reads the HTTP access log given as its only argument and prints:
+Write a Bash script solution.sh (awk is fine, but use only POSIX awk features: `awk` may not be GNU awk) that reads the HTTP access log given as its only argument and prints:
 - one line `STATUS COUNT` per HTTP status code, sorted by status code ascending,
 - then a final line `total_bytes N`, where N is the sum of all response sizes (a size of `-` counts as 0).
 

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <dlfcn.h>
 // Weak, so the harness still links where dlopen needs -ldl (glibc < 2.34); it then skips the libubsan step.
+// Both are checked: ASan's runtime has its own dlopen, so dlopen can resolve where dlsym doesn't.
 #pragma weak dlopen
 #pragma weak dlsym
 #include <functional>
@@ -48,7 +49,7 @@ static void harness_on_death(void) {
 // there too.
 static void harness_set_death_callback(void (*cb)()) {
     __sanitizer_set_death_callback(cb);
-    void* ub = dlopen ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : nullptr;
+    void* ub = dlopen && dlsym ? dlopen("libubsan.so.1", RTLD_NOW | RTLD_NOLOAD) : nullptr;
     auto set = ub ? reinterpret_cast<void (*)(void (*)())>(dlsym(ub, "__sanitizer_set_death_callback")) : nullptr;
     if (set) set(cb);
 }
