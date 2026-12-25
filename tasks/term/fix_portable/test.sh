@@ -50,6 +50,7 @@ put "logs/web server's.log" "$(for i in 1 2 3 4 5 6 7 8; do printf 'GET /index.h
 put logs/sub/deep.log 'password=zzz\n'
 put logs/-v.log 'password=dash ok\n'
 put 'logs/say "hi".log' 'hi password=q1\n'
+put logs/.hidden.log 'not matched by logs/*.log: password=keep\n'
 put logs/app.log.1 'old\n'
 put 'logs/old runs/app.log.12' 'old\n'
 put logs/.app.log.2 'old\n'
@@ -85,8 +86,11 @@ rc=$?
 ran_interpreter "$case1"
 [ "$rc" -eq 0 ] || fail "$case1 -- exit status $rc, want 0 (stderr: $(shown "$T/err"))"
 [ ! -s "$T/err" ] || fail "$case1 -- printed to stderr: $(shown "$T/err")"
-printf '%s\n' "$want_out" > "$T/want_out"
-cmp -s "$T/want_out" "$T/out" || fail "$case1 -- printed $(shown "$T/out"), want $(printf '%q' "$want_out")"
 cd "$T" || exit 1
-diff -r want work >&2 || fail "$case1 -- wrong files afterwards (diff above: < want, > got; 'Only in' lines name files that should or shouldn't exist)"
+# Both checks run before either fails, so a wrong printed line doesn't hide wrong files.
+wrong=
+diff -r want work >&2 || wrong="wrong files afterwards (diff above: < want, > got; 'Only in' lines name files that should or shouldn't exist)"
+printf '%s\n' "$want_out" > want_out
+cmp -s want_out out || wrong="${wrong:+$wrong, and }printed $(shown out), want $(printf '%q' "$want_out")"
+[ -z "$wrong" ] || fail "$case1 -- $wrong"
 echo 'harness: all checks passed'

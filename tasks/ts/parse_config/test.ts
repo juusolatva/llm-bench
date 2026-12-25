@@ -49,6 +49,7 @@ const harness_cases: [string, harness_Expected][] = [
   [`{${harness_valid},"zeta":1,"alpha":2}`, { error: "zeta: unknown key" }],
   [`{"zeta":1,${harness_valid},"tags":[1]}`, { error: "tags[0]: expected string" }],
   [`{${harness_valid},"__proto__":{}}`, { error: "__proto__: unknown key" }],
+  [`{${harness_valid},"hasOwnProperty":1}`, { error: "hasOwnProperty: unknown key" }],
   ['{"zeta":1}', { error: "name: missing" }],
 ];
 

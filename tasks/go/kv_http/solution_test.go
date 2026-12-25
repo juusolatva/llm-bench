@@ -72,6 +72,7 @@ func TestCRUD(t *testing.T) {
 	s.expect(h, "DELETE", "/kv/a", "", 404)
 	s.expect(h, "POST", "/kv/a", "x", 405)
 	s.expect(h, "PATCH", "/kv/a", "x", 405)
+	s.expect(h, "HEAD", "/kv/a", "", 405)
 	s.expect(h, "POST", "/kv/", "x", 404)
 	s.expect(h, "POST", "/other", "x", 404)
 	s.expect(h, "DELETE", "/kv/a/b", "", 404)

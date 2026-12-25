@@ -2,7 +2,7 @@ A server pushes state updates to many clients, some of them on slow connections.
 
 ```ts
 export interface Client {
-  /** Queues chunk for sending. Returns false when the client's buffer is full; drained() is called once it has emptied. */
+  /** Queues chunk for sending. Returns false when the client's buffer is now full: chunk is still queued and will be sent, so the client hasn't missed it. drained() is called once the buffer has emptied. */
   write(chunk: string): boolean;
   /** Bytes queued but not yet sent. */
   readonly bufferedBytes: number;

@@ -64,6 +64,9 @@ put .git/config '[core]\n# config.yaml\n'
 put sub/.git/HEAD 'config.yaml\n'
 put node_modules/x.js 'require("config.yaml")\n'
 put web/node_modules/pkg/index.js 'load("config.yaml")\n'
+# Regular files with these names aren't directories, so they count (a linked Git worktree has such a .git file).
+put worktree/.git 'gitdir: /srv/config.yaml.git/worktrees/x\n'
+put docs/node_modules 'a file, not a directory: config.yaml\n'
 put node_modules.txt 'node_modules may mention config.yaml\n'
 put src/-v.txt 'flag file: config.yaml\n'
 put "src/it's here.txt" 'quoted name, config.yaml inside\n'
@@ -75,7 +78,7 @@ ln -s app.py link.py
 ln -s docs linkdir
 ln -s missing.txt dangling
 run "bash solution.sh in a directory with these files and symbolic links (PATH: CONTENTS or -> TARGET):$(describe)
-" ./.env ./.github/workflows/ci.yml ./app.py './docs/setup guide.md' ./node_modules.txt ./src/-v.txt "./src/it's here.txt" ./src/tail.txt ./src/twice.txt
+" ./.env ./.github/workflows/ci.yml ./app.py ./docs/node_modules './docs/setup guide.md' ./node_modules.txt ./src/-v.txt "./src/it's here.txt" ./src/tail.txt ./src/twice.txt ./worktree/.git
 
 rm -rf "$W" && mkdir "$W" && cd "$W" || exit 1
 put notes.txt 'config_yaml\n'
