@@ -210,7 +210,7 @@ func TestErrorCancelsAndStops(t *testing.T) {
 		t.Fatalf("%s: took %v; the context passed to running calls was not canceled after the error", cs, elapsed)
 	}
 	if !errors.Is(err, boom) || got != nil {
-		t.Fatalf("%s: got %v, %v; want nil and the error returned by f (boom)", cs, got, err)
+		t.Fatalf("%s: got %#v, %v; want nil and the error returned by f (boom)", cs, got, err)
 	}
 	if a := h.active.Load(); a != 0 {
 		t.Fatalf("%s: returned while %d calls of f were still running", cs, a)
@@ -247,29 +247,40 @@ func TestFirstErrorInTime(t *testing.T) {
 		return x, nil
 	})
 	if !errors.Is(err, first) || got != nil {
-		t.Fatalf("%s: got %v, %v; want nil and the error returned first in time (first), not the one of the lowest input", cs, got, err)
+		t.Fatalf("%s: got %#v, %v; want nil and the error returned first in time (first), not the one of the lowest input", cs, got, err)
 	}
 }
 
 func TestErrorWithOneWorker(t *testing.T) {
 	const cs = "ParallelMap([0 1 2 3 4], workers 1) with f always failing"
 	boom := errors.New("boom")
-	var h harnessTracker
-	got, err := ParallelMap(context.Background(), []int{0, 1, 2, 3, 4}, 1, func(ctx context.Context, x int) (int, error) {
-		h.enter()
-		defer h.leave()
-		return 0, boom
-	})
-	if !errors.Is(err, boom) || got != nil {
-		t.Fatalf("%s: got %v, %v; want nil and boom", cs, got, err)
+	// Repeated, because a solution that keeps starting calls after the error may do so only in some runs.
+	const rounds = 100
+	over, most := 0, int64(0) // runs with more than 2 calls, and the most calls in one run
+	for round := 0; round < rounds; round++ {
+		var h harnessTracker
+		got, err := ParallelMap(context.Background(), []int{0, 1, 2, 3, 4}, 1, func(ctx context.Context, x int) (int, error) {
+			h.enter()
+			defer h.leave()
+			return 0, boom
+		})
+		if !errors.Is(err, boom) || got != nil {
+			t.Fatalf("%s: got %#v, %v; want nil and boom", cs, got, err)
+		}
+		if a := h.active.Load(); a != 0 {
+			t.Fatalf("%s: returned while %d calls of f were still running", cs, a)
+		}
+		// The first call fails, so no other call may start. As above, one call that races with recording the
+		// error is tolerated.
+		if n := h.started.Load(); n > 2 {
+			over++
+			most = max(most, n)
+		}
 	}
-	if a := h.active.Load(); a != 0 {
-		t.Fatalf("%s: returned while %d calls of f were still running", cs, a)
-	}
-	// The first call fails, so no other call may start. As above, one call that races with recording the
-	// error is tolerated.
-	if n := h.started.Load(); n > 2 {
-		t.Fatalf("%s: f was called %d times, want at most 2 (the first call fails, and no new calls may start after an error)", cs, n)
+	// The tolerated race can, very rarely (about 1 run in 1000), let a second call through. Requiring several such
+	// runs keeps the verdict from depending on it.
+	if over >= 5 {
+		t.Fatalf("%s: f was called more than 2 times in %d of %d identical runs (up to %d times), want at most 2 (the first call fails, and no new calls may start after an error)", cs, over, rounds, most)
 	}
 }
 
@@ -297,7 +308,7 @@ func TestParentCancel(t *testing.T) {
 		t.Fatalf("%s: did not stop promptly after ctx was canceled (calls must get a context derived from ctx)", cs)
 	}
 	if !errors.Is(err, context.Canceled) || got != nil {
-		t.Fatalf("%s: got %v, %v; want nil and context.Canceled (ctx.Err() wins over errors returned by f)", cs, got, err)
+		t.Fatalf("%s: got %#v, %v; want nil and context.Canceled (ctx.Err() wins over errors returned by f)", cs, got, err)
 	}
 	if a := h.active.Load(); a != 0 {
 		t.Fatalf("%s: returned while %d calls of f were still running", cs, a)
@@ -307,18 +318,52 @@ func TestParentCancel(t *testing.T) {
 	}
 }
 
-func TestAlreadyCanceled(t *testing.T) {
+func TestCancelWhileSucceeding(t *testing.T) {
+	const cs = "ParallelMap([0 1 2], workers 3) with ctx canceled once all three calls of f are running, which then return x and a nil error"
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	var calls atomic.Int64
-	got, err := ParallelMap(ctx, []int{1, 2, 3}, 2, func(ctx context.Context, x int) (int, error) {
-		calls.Add(1)
+	defer cancel()
+	var started atomic.Int64
+	canceled := make(chan struct{})
+	watchdog := time.After(2 * time.Second) // for solutions that never run the three calls at the same time
+	got, err := ParallelMap(ctx, []int{0, 1, 2}, 3, func(_ context.Context, x int) (int, error) {
+		if started.Add(1) == 3 {
+			cancel()
+			close(canceled)
+		}
+		select {
+		case <-canceled:
+		case <-watchdog:
+		}
 		return x, nil
 	})
-	if !errors.Is(err, context.Canceled) || got != nil {
-		t.Fatalf("ParallelMap(already canceled ctx, [1 2 3], workers 2): got %v, %v; want nil and context.Canceled", got, err)
+	if n := started.Load(); n != 3 {
+		t.Fatalf("%s: f was called %d times, want 3", cs, n)
 	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("ParallelMap(already canceled ctx, [1 2 3], workers 2): f was called %d times, want 0 (no calls may start once ctx is canceled)", n)
+	if !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("%s: got %#v, %v; want nil and context.Canceled (ctx was canceled before ParallelMap returned)", cs, got, err)
+	}
+}
+
+func TestAlreadyCanceled(t *testing.T) {
+	const cs = "ParallelMap(already canceled ctx, [1 2 3], workers 2)"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Repeated, because a select between ctx.Done() and a free worker picks one at random when both are ready, so a
+	// solution that relies on it alone starts calls only in some runs: about half of them, or as few as 1 in 500 if
+	// its workers are seldom ready that early.
+	const rounds = 5000
+	for round := 1; round <= rounds; round++ {
+		var calls atomic.Int64
+		got, err := ParallelMap(ctx, []int{1, 2, 3}, 2, func(ctx context.Context, x int) (int, error) {
+			calls.Add(1)
+			return x, nil
+		})
+		if !errors.Is(err, context.Canceled) || got != nil {
+			t.Fatalf("%s: got %#v, %v; want nil and context.Canceled", cs, got, err)
+		}
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("%s: f was called %d times, want 0 (no calls may start once ctx is canceled); "+
+				"this was run %d of up to %d identical ones, so it may not happen every time", cs, n, round, rounds)
+		}
 	}
 }

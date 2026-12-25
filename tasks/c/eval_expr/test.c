@@ -94,6 +94,7 @@ int main(void) {
     harness_t("1 + 2 * (3 - 4) / 2 - 8", 0, -8);
     harness_t("- 2", 0, -2);
     harness_t("- ( - 2 )", 0, 2);
+    harness_t("- - 2", 0, 2);
     harness_t("", -1, 0);
     harness_t("   ", -1, 0);
     harness_t("1+", -1, 0);

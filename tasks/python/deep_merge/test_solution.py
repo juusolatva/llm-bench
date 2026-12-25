@@ -48,6 +48,15 @@ for harness_which in ("a", "b"):
     assert harness_nested == {"l": [[1], {"d": 1}]}, (
         f"r = deep_merge({harness_shown}); r['l'][0].append(2); r['l'][1]['d'] = 9 changed {harness_which} to {harness_nested!r}; "
         f"want {harness_which} unchanged ({{'l': [[1], {{'d': 1}}]}}): the result must not share dicts or lists with a or b, including ones nested in lists")
+for harness_which in ("a", "b"):
+    harness_nested = {"t": ([1], 2)}
+    harness_args = (harness_nested, {}) if harness_which == "a" else ({}, harness_nested)
+    harness_shown = ", ".join(repr(x) for x in harness_args)
+    harness_r = harness_check(*harness_args, {"t": ([1], 2)})
+    harness_r["t"][0].append(3)
+    assert harness_nested == {"t": ([1], 2)}, (
+        f"r = deep_merge({harness_shown}); r['t'][0].append(3) changed {harness_which} to {harness_nested!r}; "
+        f"want {harness_which} unchanged ({{'t': ([1], 2)}}): the result must not share dicts or lists with a or b, including ones nested in tuples")
 harness_r = harness_check({"k": 1}, harness_b := {"k": {"z": 1}}, {"k": {"z": 1}})
 harness_r["k"]["z"] = 2
 assert harness_b == {"k": {"z": 1}}, (f"r = deep_merge({{'k': 1}}, {{'k': {{'z': 1}}}}); r['k']['z'] = 2 changed b to {harness_b!r}; want b "

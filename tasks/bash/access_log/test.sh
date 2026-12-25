@@ -19,6 +19,13 @@ check() {
 }
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
+# The prompt allows only POSIX awk features. Where awk is GNU awk, which accepts more, a wrapper that comes first on
+# PATH turns its extensions off (asort, gensub, match with an array, ...), so the result doesn't depend on the host's
+# awk. Not --posix: gawk then also rejects length(ARRAY), which POSIX allows since 2024 and other awks accept.
+if command -v gawk > /dev/null; then
+    mkdir "$T/bin" && printf '#!/bin/bash\nexec gawk --traditional --re-interval "$@"\n' > "$T/bin/awk" && chmod +x "$T/bin/awk" || exit 1
+    export PATH="$T/bin:$PATH"
+fi
 
 cat > "$T/access log" <<'EOF'
 127.0.0.1 - - [10/Oct/2024:13:55:36 +0000] "GET /index.html HTTP/1.1" 200 2326

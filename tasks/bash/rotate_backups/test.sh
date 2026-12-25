@@ -21,6 +21,9 @@ untouched() {
     [ -z "$c" ] || fail "$1: modified these files, want the files that are kept left untouched (each contained its own name):$c"
 }
 
+# said: what the solution printed, for messages about wrong files (its errors usually show why).
+said() { printf 'its stdout: %q, stderr: %q' "$(head -c 1000 out)" "$(head -c 1000 err)"; }
+
 # The modification times are deliberately not in name order.
 setup() {
     rm -rf d; mkdir -p d/sub
@@ -48,7 +51,7 @@ snapshot > before
 bash "$SOL" d 2 > out 2> err < /dev/null || fail "bash solution.sh d 2 with $files: exit status $?, want 0 (stderr: $(cat err))"
 printf '%s\n' './db 1.bak' './db 3.bak' './new dir.bak/inner.bak' './notes.bak.txt' './notes.txt' './sub/old.bak' './xbak' > want
 listing > got
-cmp -s got want || { diff want got >&2; fail "bash solution.sh d 2 with $files: wrong files left in d (diff above: < want, > got)"; }
+cmp -s got want || { diff want got >&2; fail "bash solution.sh d 2 with $files: wrong files left in d (diff above: < want, > got; $(said))"; }
 untouched "bash solution.sh d 2 with $files" d
 snapshot > after
 [ -z "$(comm -13 before after)" ] || fail "bash solution.sh d 2 with $files: changed the modification time of kept files: $(comm -13 before after | cut -f1 | paste -sd ' ' -); want them left untouched"
@@ -60,27 +63,31 @@ setup
 bash "$SOL" d 0 > out 2> err < /dev/null || fail "bash solution.sh d 0 with $files: exit status $?, want 0 (stderr: $(cat err))"
 printf '%s\n' './new dir.bak/inner.bak' './notes.bak.txt' './notes.txt' './sub/old.bak' './xbak' > want
 listing > got
-cmp -s got want || { diff want got >&2; fail "bash solution.sh d 0 with $files: wrong files left in d, want every .bak directly in d deleted (diff above: < want, > got)"; }
+cmp -s got want || { diff want got >&2; fail "bash solution.sh d 0 with $files: wrong files left in d, want every .bak directly in d deleted (diff above: < want, > got; $(said))"; }
 untouched "bash solution.sh d 0 with $files" d
 sort out > got
 printf '%s\n' 'd/db 1.bak' 'd/db 2.bak' 'd/db 3.bak' 'd/db 4.bak' > want
 cmp -s got want || { diff want got >&2; fail "bash solution.sh d 0 with $files: wrong deleted paths printed, sorted here (diff above: < want, > got)"; }
 
-# DIR with a space and a leading "./", printed exactly as given.
+# DIR with a space and a leading "./", printed exactly as given. The hidden file is only in this case: in d it would
+# change the order in which a glob lists the files, which can hide a sorting bug.
+mydir="DIR 'my dir' containing 'new.bak' (modified 2024-01-01), 'old.bak' (2023-01-01) and '.hidden old.bak' (2022-01-01)"
 rm -rf 'my dir'; mkdir 'my dir'
 touch -d '2024-01-01' 'my dir/new.bak'
 touch -d '2023-01-01' 'my dir/old.bak'
-bash "$SOL" './my dir' 1 > out 2> err < /dev/null || fail "bash solution.sh './my dir' 1 with DIR 'my dir' containing 'new.bak' (modified 2024-01-01) and 'old.bak' (2023-01-01): exit status $?, want 0 (stderr: $(cat err))"
-printf '%s\n' './my dir/old.bak' > want
-cmp -s out want || { diff want out >&2; fail "bash solution.sh './my dir' 1 with DIR 'my dir' containing 'new.bak' (modified 2024-01-01) and 'old.bak' (2023-01-01): wrong output, want the deleted path as DIR/NAME with DIR exactly as given (diff above: < want, > got)"; }
-[ -e 'my dir/new.bak' ] && [ ! -e 'my dir/old.bak' ] || fail "bash solution.sh './my dir' 1: want 'my dir/old.bak' deleted and 'my dir/new.bak' kept"
+touch -d '2022-01-01' 'my dir/.hidden old.bak'
+bash "$SOL" './my dir' 1 > out 2> err < /dev/null || fail "bash solution.sh './my dir' 1 with $mydir: exit status $?, want 0 (stderr: $(cat err))"
+sort out > got
+printf '%s\n' './my dir/.hidden old.bak' './my dir/old.bak' > want
+cmp -s got want || { diff want got >&2; fail "bash solution.sh './my dir' 1 with $mydir: wrong output, sorted here, want the deleted paths as DIR/NAME with DIR exactly as given (diff above: < want, > got; stderr: $(head -c 1000 err))"; }
+[ -e 'my dir/new.bak' ] && [ ! -e 'my dir/old.bak' ] && [ ! -e 'my dir/.hidden old.bak' ] || fail "bash solution.sh './my dir' 1 with $mydir: want only 'my dir/new.bak' kept ($(said))"
 
 setup
 bash "$SOL" d 10 > out 2> err < /dev/null || fail "bash solution.sh d 10 with $files: exit status $?, want 0 (stderr: $(cat err))"
 listing > got
 setup
 listing > want
-cmp -s got want || { diff want got >&2; fail "bash solution.sh d 10 with $files: wrong files left in d, want nothing deleted (diff above: < want, > got)"; }
+cmp -s got want || { diff want got >&2; fail "bash solution.sh d 10 with $files: wrong files left in d, want nothing deleted (diff above: < want, > got; $(said))"; }
 untouched "bash solution.sh d 10 with $files" d
 [ ! -s out ] || fail "bash solution.sh d 10 with $files: printed $(cat out), want no output (nothing deleted)"
 
@@ -93,7 +100,7 @@ for f in 'no bak/x.bak.txt' 'no bak/xbak' 'no bak/with space.txt' 'no bak/y.bak/
 bash "$SOL" 'no bak' 2 > out 2> err < /dev/null || fail "bash solution.sh 'no bak' 2 with $nobak: exit status $?, want 0 (stderr: $(head -c 2000 err))"
 [ ! -s out ] || fail "bash solution.sh 'no bak' 2 with $nobak: printed $(head -c 2000 out), want no output (nothing deleted)"
 (cd 'no bak' && find . | sort) > got
-cmp -s got want || { diff want got >&2; fail "bash solution.sh 'no bak' 2 with $nobak: entries of 'no bak' changed, want nothing deleted (diff above: < want, > got)"; }
+cmp -s got want || { diff want got >&2; fail "bash solution.sh 'no bak' 2 with $nobak: entries of 'no bak' changed, want nothing deleted (diff above: < want, > got; $(said))"; }
 untouched "bash solution.sh 'no bak' 2 with $nobak" 'no bak'
 
 setup
