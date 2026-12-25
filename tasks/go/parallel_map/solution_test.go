@@ -324,7 +324,9 @@ func TestCancelWhileSucceeding(t *testing.T) {
 	defer cancel()
 	var started atomic.Int64
 	canceled := make(chan struct{})
-	watchdog := time.After(2 * time.Second) // for solutions that never run the three calls at the same time
+	// Closed, not sent on, so it releases every waiting call of a solution that never runs the three at the same time.
+	watchdog := make(chan struct{})
+	time.AfterFunc(2*time.Second, func() { close(watchdog) })
 	got, err := ParallelMap(ctx, []int{0, 1, 2}, 3, func(_ context.Context, x int) (int, error) {
 		if started.Add(1) == 3 {
 			cancel()
