@@ -427,6 +427,44 @@ def test_asm_symbol_check_feedback(monkeypatch, tmp_path, mock_server):
     assert "U memmove" in feedback
 
 
+def test_asm_feedback_quotes_the_failing_line(tmp_path):
+    """Assembler errors and crash reports name lines of solution.s; the output shows those lines too."""
+    task = builtin_task("asm_sum_above")
+    crash = ASM_GOOD.replace("xorl    %eax, %eax\n", "xorl    %eax, %eax\n        movq    (%rax), %rax\n", 1)
+    for reply, stage, message, line in [
+        (
+            crash.replace("(%rax), %rax", "(%rax), %eax"),
+            "build",
+            r"solution\.s:(\d+): Error: .*",
+            "movq    (%rax), %eax",
+        ),
+        (crash, "test", r" in sum_above \S*solution\.s:(\d+)", "movq    (%rax), %rax"),
+    ]:
+        code = llm_bench.extract_code(reply, "asm")
+        passed, log, got_stage, _, out = llm_bench.run_task(task, code, tmp_path / "w")
+        assert (passed, got_stage) == (False, stage), log
+        number = int(re.search(message, out).group(1))
+        assert code.splitlines()[number - 1].strip() == line
+        assert f"{number:>5} |         {line}\n" in out
+
+
+def test_asm_function_outside_text_still_builds(tmp_path):
+    """The second assembly, with line numbers for crash reports, fails for a function outside .text (see
+    test_asm_debug_object); the first object is used then, so the solution still passes."""
+    code = llm_bench.extract_code(ASM_GOOD, "asm").replace(".text\n", '.section .text.hot,"ax"\n', 1)
+    assert ".text.hot" in code
+    passed, log, *_ = llm_bench.run_task(builtin_task("asm_sum_above"), code, tmp_path / "w")
+    assert passed, log
+
+
+def test_memory_limit_is_explained(tmp_path):
+    """The sandbox kills everything in it at the memory limit, so nothing inside could report it."""
+    code = "x = []\nwhile True:\n    x.append(bytearray(10**7))\n"
+    passed, log, stage, _, out = llm_bench.run_task(builtin_task("py_deep_merge"), code, tmp_path / "w")
+    assert (passed, stage) == (False, "test"), log
+    assert out == f"$ python3 test_solution.py\n{llm_bench.KILLED_NOTE}"
+
+
 def test_asm_exit_syscall_fails_the_case(tmp_path):
     """The harness runs each case in a child that reports its verdict through a pipe, so a solution that ends the
     child with status 0 before returning fails instead of passing the case."""

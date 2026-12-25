@@ -50,6 +50,31 @@ def test_extract_code_takes_last_unless_much_shorter():
     assert llm_bench.extract_code("```c\na\n```\n```C\nb\n```", "c") == "b\n"
 
 
+def test_extract_code_takes_a_final_rewrite_over_a_third_of_the_longest():
+    draft, rewrite = "# a long comment that thinks aloud\n" * 10, "x = 1\n" * 24  # 349 and 143 characters
+    reply = f"```python\n{draft}```\nCleaner:\n```python\n{rewrite}```"
+    assert llm_bench.extract_code(reply, "python") == rewrite
+    snippet = "x = 1\n" * 15  # 89 characters: under a third
+    assert llm_bench.extract_code(reply.replace(rewrite, snippet), "python") == draft
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("```python\nx = 1\n", "x = 1\n"),
+        ("\n  ```\n  x = 1\n", "x = 1\n"),  # at the start of the reply any tag counts, and the indentation goes
+        ("Here you go:\n```python\nx = 1", "x = 1"),
+        ("Here you go: ```python\nx = 1", "x = 1"),
+        ("````python\nx = 1\n```\n", "x = 1\n```\n"),  # the shorter fence doesn't close it
+        ("Output:\n```\n3 the\n\nSolution:\n```python\nx = 1\n", "x = 1\n"),  # after an unclosed fence without a tag
+        ("x = 1\n```bash\ny\n", "x = 1\n```bash\ny\n"),  # another language's tag after text: not a fence
+        ("```python\nx = 1\n```\nAlso:\n```python\ny = 2\n", "x = 1\n"),  # a complete block wins
+    ],
+)
+def test_extract_code_unclosed_fence(text, want):
+    assert llm_bench.extract_code(text, "python") == want
+
+
 def test_extract_code_tag_with_suffix():
     text = "```python:solution.py\ncode\n```\n```bash\npython3 solution.py --help\n```"
     assert llm_bench.extract_code(text, "python") == "code\n"
@@ -212,6 +237,7 @@ DEGENERATE_REPLIES = [
     lambda n: "```py\nx```\n" * n + "y\n" * n + "```\n",  # glued fences, one own-line fence at the end
     lambda n: "````py\n" + "x```\n" * n + "````\n",
     lambda n: "[THINK]" * n + "```py\nx\n```",
+    lambda n: "```sh\nx\n" * n,  # never closed, and another language's tag
 ]
 
 
@@ -239,6 +265,35 @@ def test_clip_keeps_head_and_tail():
     assert out.endswith("T" * 10)
     assert "truncated" in out
     assert llm_bench.clip("short", limit=30) == "short"
+
+
+def test_clip_shows_the_first_compiler_error():
+    """g++ prints a template error's instantiations first; the line in the solution comes just before the error."""
+    before = "/usr/include/x.h:1:2:   required from 'f'\n" * 200
+    error = "solution.hpp:61:23:   required from 'put'\n/usr/include/y.h:191:11: error: no matching function\n"
+    out = llm_bench.clip(before + error + "note\n" * 5000 + "end\n")
+    assert error in out
+    assert out.startswith(before[:900])
+    assert out.endswith("end\n")
+    assert out.count("[... truncated ...]") == 2
+    assert len(out) <= llm_bench.FEEDBACK_CHARS + 2 * len("\n[... truncated ...]\n")
+    # An error in the head or in the tail is shown anyway, and output without one keeps the plain head.
+    for text in (error + "note\n" * 5000, "note\n" * 5000 + error, "error: x\n" * 5000):
+        assert llm_bench.clip(text) == f"{text[:4000]}\n[... truncated ...]\n{text[-2000:]}"
+    # A very long line before the error doesn't push it out of the window.
+    assert error in llm_bench.clip("/usr/include/x.h:1:2: note: " + "x" * 9000 + "\n" + error + "note\n" * 5000)
+    # Near the tail, the window and the tail become one piece: nothing is split, repeated or lost.
+    for after in range(1700, 2300, 7):
+        out = llm_bench.clip("note\n" * 5000 + error + "x" * after)
+        assert out.count(error) == 1
+        assert out.count("[... truncated ...]") == 1
+        assert len(out) == llm_bench.FEEDBACK_CHARS + len("\n[... truncated ...]\n")
+
+
+def test_clip_is_linear():
+    assert_linear(llm_bench.clip, lambda n: "a" * 4 * n)
+    assert_linear(llm_bench.clip, lambda n: "a:1:" * n)
+    assert_linear(llm_bench.clip, lambda n: "a:1: \n" * n)
 
 
 def test_extract_code_prefers_the_ts_block():

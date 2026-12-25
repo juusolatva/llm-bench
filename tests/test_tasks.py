@@ -243,6 +243,35 @@ def test_asm_symbol_check(tmp_path, source, ok, message):
     assert re.search(message, result.stdout)
 
 
+@pytest.mark.skipif(not ASM_HOST, reason="needs gcc and nm on an x86-64 host")
+@pytest.mark.parametrize(
+    ("source", "replaced"),
+    [
+        (".text\n.globl f\nf:\n  ret\n", True),
+        (".intel_syntax noprefix\n.text\n.globl f\nf:\n  mov rax, 1\n  ret", True),  # no final newline
+        ('.section .text.hot,"ax"\n.globl f\nf:\n  ret\n', False),  # .size can't be computed from .text
+    ],
+)
+def test_asm_debug_object(tmp_path, source, replaced):
+    """check_solution.sh replaces the object with one that has line numbers and the same code, if that assembles.
+    Runs on the host with these trusted fixtures (no model output involved)."""
+
+    def run(*cmd):
+        return llm_bench.subprocess.run(cmd, cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+    def code():
+        return run("objdump", "-d", "solution.o").split("Disassembly", 1)[1]
+
+    (tmp_path / "check_solution.sh").write_text(llm_bench.ASM_SOLUTION_CHECK)
+    (tmp_path / "solution.s").write_text(source)
+    run("gcc", "-c", "solution.s", "-o", "solution.o")
+    first, before = (tmp_path / "solution.o").read_bytes(), code()
+    assert run("bash", "check_solution.sh", "solution.s", "solution.o") == ""
+    assert ((tmp_path / "solution.o").read_bytes() != first) is replaced
+    assert code() == before
+    assert (".debug_line" in run("objdump", "-h", "solution.o")) is replaced
+
+
 ASM_TASKS = [t for t in BUILTIN_TASKS if t["lang"] == "asm"]
 
 

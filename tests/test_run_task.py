@@ -2,11 +2,22 @@
 
 import json
 import re
+import subprocess
 import time
 
 import pytest
 
 import llm_bench
+
+
+def stub_run_cmd(monkeypatch, rc, out, timed_out=False):
+    """Make run_cmd return out as if the script had printed it and then its end marker (see echoing_script)."""
+
+    def run_cmd(cmd, cwd):
+        end = re.search(r"\[script end [0-9a-f]{32}\]", cmd[-1]).group()
+        return llm_bench.CmdResult(rc, f"{out}{end}\n", timed_out)
+
+    monkeypatch.setattr(llm_bench, "run_cmd", run_cmd)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +108,7 @@ def test_run_task_failure_stage(monkeypatch, tmp_path, output, rc, timed_out, st
         return text.replace("$ 0", f"$ {rendered[0]}").replace("$ 1", f"$ {rendered[1]}")
 
     out = expand(output)
-    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, timed_out))
+    stub_run_cmd(monkeypatch, rc, out, timed_out)
     (tmp_path / "w").mkdir()
     (tmp_path / "w" / "stale").write_text("from an earlier attempt")
     ok, log, got_stage, cmd, fail_out = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
@@ -147,14 +158,14 @@ def test_run_task_strips_ansi_for_ts(monkeypatch, tmp_path):
     """tsc's pretty output is colored; the model gets it without escape sequences."""
     rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["ts"]["cmds"]]
     out = f"$ {rendered[0]}\n$ {rendered[1]}\n\x1b[96mok\x1b[0m\n\x1b[1m{llm_bench.HARNESS_FINAL_LINE}\x1b[0m\n"
-    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(0, out, False))
+    stub_run_cmd(monkeypatch, 0, out)
     ok, log, *_ = llm_bench.run_task({"lang": "ts", "test": "harness"}, "code", tmp_path / "w")
     assert ok
     assert "\x1b" not in log
     assert (tmp_path / "w" / "tsconfig.json").is_file()
     assert (tmp_path / "w" / "package.json").is_file()
     fail = f"$ {rendered[0]}\ntest.ts:2:7 - \x1b[91merror\x1b[0m TS2322\n"
-    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(2, fail, False))
+    stub_run_cmd(monkeypatch, 2, fail)
     ok, _, stage, cmd, fail_out = llm_bench.run_task({"lang": "ts", "test": "harness"}, "code", tmp_path / "w")
     assert (ok, stage, cmd) == (False, "build", rendered[0])
     assert fail_out == f"$ {rendered[0]}\ntest.ts:2:7 - error TS2322\n"
@@ -163,7 +174,7 @@ def test_run_task_strips_ansi_for_ts(monkeypatch, tmp_path):
 def test_run_task_keeps_ansi_for_other_languages(monkeypatch, tmp_path):
     rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"]]
     out = f"$ {rendered[0]}\n$ {rendered[1]}\n\x1b[1mFAIL\x1b[0m\n"
-    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(1, out, False))
+    stub_run_cmd(monkeypatch, 1, out)
     assert (
         llm_bench.run_task({"lang": "c", "test": "h"}, "code", tmp_path / "w")[4]
         == f"$ {rendered[1]}\n\x1b[1mFAIL\x1b[0m\n"
@@ -205,7 +216,7 @@ def test_run_task_soft_time_limit(monkeypatch, tmp_path, output, rc, stage, fed_
     test_out = output.replace("$ 1", f"$ {rendered[1]}")
     out = f"$ {rendered[0]}\n{test_out}"
     monkeypatch.setattr(llm_bench, "soft_stop", lambda lang: llm_bench.SoftStop("ABRT", 0, MARKER))
-    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, False))
+    stub_run_cmd(monkeypatch, rc, out)
     ok, _, got_stage, cmd, fail_out = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
     assert (ok, got_stage, cmd) == (False, stage, rendered[1])
     assert fail_out == (test_out if fed_back is None else fed_back.replace("$ 1", f"$ {rendered[1]}"))
@@ -240,6 +251,74 @@ def test_run_task_runs_the_test_command_under_timeout(monkeypatch, tmp_path):
     assert script.count("timeout -s") == 1
     assert MARKER in script
     assert "${" not in script  # systemd-run would expand it in the command line
+
+
+def test_run_task_says_when_the_sandbox_was_killed(monkeypatch, tmp_path):
+    """Output without the script's end marker means the whole sandbox was killed (out of memory): without a note the
+    model would get an empty output, or one that stops in the middle of a line."""
+    gcc, t = (llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"])
+    task = {"lang": "c", "test": "harness"}
+    note = llm_bench.KILLED_NOTE
+    assert "2 GiB memory limit" in note
+    for output, stage, fed_back in [
+        (f"$ {gcc}\n$ {t}\n", "test", f"$ {t}\n{note}"),
+        (f"$ {gcc}\n$ {t}\ntest a ... ", "test", f"$ {t}\ntest a ... \n{note}"),
+        (f"$ {gcc}\n", "build", f"$ {gcc}\n{note}"),
+    ]:
+        monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd, out=output: llm_bench.CmdResult(1, out, False))
+        ok, log, got_stage, _, fail_out = llm_bench.run_task(task, "code", tmp_path / "w")
+        assert (ok, got_stage, fail_out) == (False, stage, fed_back)
+        assert note in log
+
+
+@pytest.mark.parametrize(
+    ("rc", "timed_out"),
+    [(-1, False), (1, True)],  # stopped at the output limit; killed at the time limit
+)
+def test_run_task_gives_no_killed_note_for_other_limits(monkeypatch, tmp_path, rc, timed_out):
+    rendered = [llm_bench.shlex.join(c) for c in llm_bench.LANGS["c"]["cmds"]]
+    out = "".join(f"$ {r}\n" for r in rendered) + "x\n[output limit exceeded]"
+    monkeypatch.setattr(llm_bench, "run_cmd", lambda cmd, cwd: llm_bench.CmdResult(rc, out, timed_out))
+    result = llm_bench.run_task({"lang": "c", "test": "harness"}, "code", tmp_path / "w")
+    assert llm_bench.KILLED_NOTE not in result[1]
+
+
+def test_run_task_quotes_the_assembly_source(monkeypatch, tmp_path):
+    """gas and ASan name only line numbers of solution.s; other languages' tools show the line themselves."""
+    first = llm_bench.shlex.join(llm_bench.LANGS["asm"]["cmds"][0])
+    out = f"$ {first}\nsolution.s: Assembler messages:\nsolution.s:2: Error: bad expression\n"
+    stub_run_cmd(monkeypatch, 1, out)
+    task = {"lang": "asm", "test": "harness"}
+    fail_out = llm_bench.run_task(task, "f:\n  call *rbx\n  ret\n", tmp_path / "w")[4]
+    assert fail_out == f"{out}    2 |   call *rbx\n"
+    assert [lang for lang, spec in llm_bench.LANGS.items() if "quote_lines" in spec] == ["asm"]
+
+
+def test_quote_source():
+    pattern = llm_bench.LANGS["asm"]["quote_lines"]
+    code = "one\n  two  \n" + "x" * 500
+    out = (
+        "solution.s:2: Error: a\nsolution.s:2: Error: b\nsolution.s:0: c\nsolution.s:9: d\n"
+        "mysolution.s:1: e\n    #0 0x40 in f /work/solution.s:3"
+    )
+    assert llm_bench.quote_source(out, code, pattern) == (
+        "solution.s:2: Error: a\n    2 |   two\nsolution.s:2: Error: b\nsolution.s:0: c\nsolution.s:9: d\n"
+        f"mysolution.s:1: e\n    #0 0x40 in f /work/solution.s:3\n    3 | {'x' * llm_bench.MAX_QUOTED_CHARS}\n"
+    )
+    assert llm_bench.quote_source(f"solution.s:{'9' * 5000}: x\n", code, pattern).count("|") == 0
+
+
+@pytest.mark.parametrize(
+    ("command", "rc", "printed"),
+    [("true", 0, True), ("exit 3", 3, True), ("false", 1, True), ("kill -9 $$", -9, False)],
+)
+def test_echoing_script_prints_the_end_marker_unless_killed(command, rc, printed):
+    """Run by bash on the host (trusted commands only)."""
+    for rendered in (["true", command], [command, "true"]):
+        script = llm_bench.echoing_script(rendered, None, "[script end 1]")
+        result = subprocess.run([llm_bench.BASH, "-ec", script], capture_output=True, text=True)
+        assert result.returncode == rc
+        assert result.stdout.endswith("[script end 1]\n") is printed
 
 
 def test_echoing_script_without_a_soft_stop():

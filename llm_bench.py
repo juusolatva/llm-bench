@@ -51,7 +51,7 @@ from typing import NamedTuple
 # --- CONFIGURATION ---
 # Part of every row's config hash: bump it whenever a change can change results (prompting, feedback,
 # code extraction, build/test handling), so rows from different versions are never mixed.
-BENCH_VERSION = "0.8.0"
+BENCH_VERSION = "0.9.0"
 # Defaults for the command-line options (see --help).
 DEFAULT_TIMEOUT_S = 1800  # per request: ~max tokens / slowest model's tok/s (at long context) + load time
 # The largest that fits a 32k context: with DEFAULT_ATTEMPTS, context_needed() is 32768 (a ~9k-token worst-case prompt
@@ -83,6 +83,7 @@ CONTEXT_TOLERANCE = 0.95  # reported prompt tokens below this share of the expec
 # underestimates the tokens per word. Well inside CONTEXT_TOLERANCE, so truncation is still told apart.
 CONTEXT_CHECK_MARGIN = 0.02
 FEEDBACK_CHARS = 6000  # max characters of failing build/test output sent back to the model
+MAX_QUOTED_CHARS = 200  # longest part of a solution line that quote_source adds to the output
 CMD_TIMEOUT_S = 60
 # The test command gets a signal (SIGABRT, or its language's "soft_signal") this long before CMD_TIMEOUT_S (see
 # echoing_script), so a program that hangs can still say where it was: a Python traceback (PYTHONFAULTHANDLER), a
@@ -90,6 +91,10 @@ CMD_TIMEOUT_S = 60
 SOFT_LIMIT_MARGIN_S = 5
 SOFT_LIMIT_NOTE = "[stopped: still running {margin} s before the {limit} s time limit for building and testing]"
 SANDBOX_MEMORY_BYTES = 2 * 1024**3
+KILLED_NOTE = (
+    "[the sandbox was killed before this command finished, most likely because it used more than the "
+    f"{SANDBOX_MEMORY_BYTES // 1024**3} GiB memory limit: look for a loop or data that grows without bound]"
+)
 SANDBOX_TASKS = 128
 SANDBOX_TMP_BYTES = 512 * 1024**2
 SANDBOX_FILE_BYTES = 64 * 1024**2
@@ -151,7 +156,8 @@ SH_HARNESS = "test.sh"  # the harness file of the Bash and terminal tasks
 # is its own crate that uses the solution's public API, and libtest's summary line is its final line.
 # TypeScript compiles solution and harness with a fixed tsconfig.json (strict, ES2023 + DOM libraries, no @types)
 # and runs the output on Node; "strip_ansi" removes the color codes of tsc's "pretty" output, which also shows
-# the failing source line.
+# the failing source line. "quote_lines" is a pattern for the solution's line numbers in the output of tools that
+# don't show the source line themselves (see quote_source).
 TS_CONFIG = """\
 {
   "compilerOptions": {
@@ -175,7 +181,13 @@ TS_CONFIG = """\
 # function pins that symbol's name at link time, so a solution can't replace libc, ASan or harness functions (a global
 # `exit` would make a failing harness exit 0). Runs inside the sandbox with LC_ALL=C, as a separate build step so its
 # message reaches the model as build feedback. Arguments: solution.s solution.o.
-ASM_SOLUTION_CHECK = """\
+# After the checks it replaces solution.o with the same code plus line numbers (-g) and a type and size for the
+# function, which ASan needs to name the solution line in a crash report. The "# 1" line names the file for the debug
+# information. If that doesn't assemble (e.g. a function outside .text, whose size can't be computed there), the first
+# solution.o stays, so this never decides whether a solution builds.
+ASM_ARCH_FLAG = "-Wa,-march=generic64+ibt"
+ASM_SOLUTION_CHECK = (
+    """\
 set -u
 arch=$(awk '
 BEGIN { quote = sprintf("%c", 39); block = 0 }
@@ -228,7 +240,18 @@ if [ "$count" -ne 1 ]; then
         "$count" "${globals:-(none)}"
     exit 1
 fi
+if [[ $globals =~ ^[A-Za-z0-9_.]+$ ]] && {
+    printf '# 1 "solution.s"\\n'
+    cat "$1"
+    printf '\\n.text\\n.type %s,@function\\n.size %s,.-%s\\n' "$globals" "$globals" "$globals"
+} | gcc -c -g """
+    + ASM_ARCH_FLAG
+    + """ -x assembler - -o debug.o 2> /dev/null; then
+    mv debug.o "$2"
+fi
+exit 0
 """
+)
 LANGS = {
     "python": {
         "prefix": "py",
@@ -330,7 +353,7 @@ LANGS = {
         "tags": ("asm", "assembly", "gas", "s", "x86asm", "x86", "x86_64", "x86-64", "gnu-as"),
         "extra": {"check_solution.sh": ASM_SOLUTION_CHECK},
         "cmds": [
-            ["gcc", "-c", "-Wa,-march=generic64+ibt", "solution.s", "-o", "solution.o"],
+            ["gcc", "-c", ASM_ARCH_FLAG, "solution.s", "-o", "solution.o"],
             ["bash", "check_solution.sh", "solution.s", "solution.o"],
             [
                 "gcc",
@@ -350,6 +373,7 @@ LANGS = {
         ],
         "final_line": HARNESS_FINAL_LINE,
         "tools": ("nm", "grep", "awk"),
+        "quote_lines": r"\bsolution\.s:(\d+)",
     },
     "bash": {
         "prefix": "bash",
@@ -495,6 +519,8 @@ SOFT_STOP_NOISE_RE = re.compile(
     r"(?:  Binary file [^\n]*\n)*",
     re.MULTILINE,
 )
+# An error line of gcc or g++: "FILE:LINE:COLUMN: error: ...".
+COMPILER_ERROR_RE = re.compile(r"^[^\n:]++:\d++:(?:\d++:)? (?:fatal )?error: ", re.MULTILINE)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")  # terminal color/style sequences (CSI)
 
 
@@ -1055,20 +1081,32 @@ def _close_in_open_fence(text, blocks, closes):
 def extract_code(text, lang=None):
     """The solution in a reply. Candidates are the fenced blocks tagged with one of the language's tags (all
     blocks if none is tagged so). The last candidate wins, which is the fixed version when a reply quotes the
-    original code first, unless it's less than half as long as the longest one: then it's a usage example or
+    original code first, unless it's less than a third as long as the longest one: then it's a usage example or
     a snippet after the full file, and the longest (the last of equally long ones) wins. A reply without a
-    fenced block is taken as code. A tag can be a file name (```solution.c), whose extension counts, and a block
-    loses the indentation of its opening fence (a fence indented inside a list), as in CommonMark."""
+    fenced block is taken as code, from after its opening fence if it has one that never closes (_unclosed_block).
+    A tag can be a file name (```solution.c), whose extension counts, and a block loses the indentation of its
+    opening fence (a fence indented inside a list), as in CommonMark."""
     text = strip_think(text)
     blocks = _code_blocks(text)
-    if not blocks:
-        return text
     tags = LANGS[lang]["tags"] if lang else ()
+    if not blocks:
+        return _unclosed_block(text, tags)
     tagged_codes = [(tag.lower(), _dedented(text, start, code)) for start, _, tag, code in blocks]
     candidates = [code for tag, code in tagged_codes if _tag_matches(tag, tags)] or [c for _, c in tagged_codes]
     longest = max(reversed(candidates), key=lambda code: len(code.strip()))
     last = candidates[-1]
-    return last if 2 * len(last.strip()) >= len(longest.strip()) else longest
+    return last if 3 * len(last.strip()) >= len(longest.strip()) else longest
+
+
+def _unclosed_block(text, tags):
+    """The code of a reply without a complete fenced block: what follows the first opening fence that starts the reply
+    or whose tag is one of tags (in CommonMark a block that never closes runs to the end), else all of text."""
+    reply_start = len(text) - len(text.lstrip())
+    for opening in FENCE_OPEN_RE.finditer(text):
+        tag = (opening.group(2) or opening.group(4) or "").lower()
+        if opening.start() <= reply_start or _tag_matches(tag, tags):
+            return _dedented(text, opening.start(), text[opening.end() :])
+    return text
 
 
 def _tag_matches(tag, tags):
@@ -1621,7 +1659,7 @@ def run_task(task, code, workdir):
     # Build and execute in one sandbox so private compiler outputs persist only
     # for this attempt. Parent-owned source/transcript files are read-only inputs.
     soft = soft_stop(lang)
-    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered, soft)], workdir)
+    (rc, out, timed_out), killed = run_script(rendered, soft, workdir)
     if f"$ {rendered[0]}" not in out.splitlines():  # the solution can't remove a line already written to the pipe
         return False, f"{out}\n[exit {rc}]", "sandbox", None, out
     out, soft_stopped = cleaned_output(lang, out, soft)
@@ -1631,7 +1669,19 @@ def run_task(task, code, workdir):
         out += "\n" + EARLY_EXIT_NOTE.format(final_line=lang["final_line"])
         return False, f"{out}\n[exit {rc}]", "test", rendered[-1], command_output(out, rendered[-1])
     stage, index = failed_step(out, rendered, timed_out or soft_stopped)
+    out = explained_output(lang, out, code, killed and not soft_stopped)
     return False, f"{out}\n[exit {rc}]", stage, rendered[index], command_output(out, rendered[index])
+
+
+def run_script(rendered, soft, workdir):
+    """Run echoing_script(rendered, soft) in the sandbox: (its CmdResult, whether the sandbox was killed under it).
+    The script prints an end marker, unique per attempt and removed here, however its commands fail. Without it (and
+    without a time or output limit, or a failure of run_cmd itself), the script was killed too: at the memory limit
+    the sandbox's OOMPolicy kills everything in it at once."""
+    end = f"[script end {uuid.uuid4().hex}]"
+    rc, out, timed_out = run_cmd([BASH, "-ec", echoing_script(rendered, soft, end)], workdir)
+    killed = rc > 0 and not timed_out and end not in out
+    return CmdResult(rc, out.replace(f"{end}\n", ""), timed_out), killed
 
 
 def cleaned_output(lang, out, soft):
@@ -1645,6 +1695,29 @@ def cleaned_output(lang, out, soft):
     if soft_stopped:
         out = SOFT_STOP_NOISE_RE.sub("", out.replace(soft.marker, soft_limit_note()))
     return out, soft_stopped
+
+
+def explained_output(lang, out, code, killed):
+    """A failed run's output with what the tools leave out: that the sandbox was killed, and the solution's lines they
+    name only by number (language spec lang's "quote_lines")."""
+    if killed:
+        out += ("" if out.endswith("\n") else "\n") + KILLED_NOTE
+    return quote_source(out, code, lang["quote_lines"]) if lang.get("quote_lines") else out
+
+
+def quote_source(out, code, pattern):
+    """out with the source line added below the first mention of each line number of code (group 1 of pattern): the
+    model gets no line numbers with its own reply, so it would have to count lines to find the one meant."""
+    source, seen, quoted = code.split("\n"), set(), []
+    for line in out.splitlines(keepends=True):
+        quoted.append(line)
+        match = re.search(pattern, line)
+        number = int(match.group(1)[:9]) if match else 0
+        if 0 < number <= len(source) and number not in seen:
+            seen.add(number)
+            newline = "" if line.endswith("\n") else "\n"
+            quoted.append(f"{newline}{number:>5} | {source[number - 1].rstrip()[:MAX_QUOTED_CHARS]}\n")
+    return "".join(quoted)
 
 
 def write_fresh_dir(directory, files):
@@ -1675,14 +1748,17 @@ def soft_stop(lang):
     return SoftStop(lang.get("soft_signal", "ABRT"), deadline_us, f"[soft stop {uuid.uuid4().hex}]")
 
 
-def echoing_script(rendered, soft=None):
+def echoing_script(rendered, soft=None, end=None):
     """A bash script that runs the rendered commands in order, printing "$ <command>" before each one. With a
     SoftStop soft, the last one runs under `timeout`, which sends its process group SIG<soft.signal> at
     soft.deadline_us (at least 1 s after it starts) and SIGKILL 2 s later, so it can print where it was before the
     sandbox kills it; the script then prints soft.marker. The wall clock is the host's (EPOCHREALTIME, with either
-    decimal separator), so the sandbox's start-up time counts too."""
+    decimal separator), so the sandbox's start-up time counts too. With end, the script prints that
+    line when it exits, also after a failed command, but not when it's killed."""
     *first, last = rendered
     lines = [line for r in first for line in (echo_line(r), r)]
+    if end is not None:
+        lines.insert(0, f"trap {shlex.quote(f'echo {shlex.quote(end)}')} EXIT")
     if soft is None:
         return "\n".join([*lines, echo_line(last), last])
     # No "${...}": systemd-run expands those in the command line (and --expand-environment=no needs systemd 254).
@@ -1729,11 +1805,23 @@ def command_output(out, command):
 
 
 def clip(text, limit=FEEDBACK_CHARS):
-    """Keep the head (first errors) and tail (summary) of long output."""
+    """Keep the head (first errors) and tail (summary) of long output. If the compiler's first error line comes later
+    than the head (g++ prints the template instantiations that led to it first), most of the head's share goes to the
+    text around that line, whose preceding lines name the place in the solution."""
     if len(text) <= limit:
         return text
     head = limit * 2 // 3
-    return text[:head] + "\n[... truncated ...]\n" + text[-(limit - head) :]
+    tail_start = len(text) - (limit - head)
+    parts = [text[:head]]
+    first = head // 4  # the head's share when the error comes later, and the length of the text shown before the error
+    error = COMPILER_ERROR_RE.search(text)
+    if error and head <= error.start() < tail_start + first:
+        start = max(text.rfind("\n", 0, error.start() - first) + 1, error.start() - 2 * first)  # lines can be long
+        end = start + head - first
+        if end >= tail_start:  # the window reaches the tail: one piece
+            return "\n[... truncated ...]\n".join([text[:first], text[first - limit :]])
+        parts = [text[:first], text[start:end]]
+    return "\n[... truncated ...]\n".join([*parts, text[tail_start:]])
 
 
 def version_tuple(text):
