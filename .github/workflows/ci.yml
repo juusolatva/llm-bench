@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  # Weekly, to catch breakage from runner image and toolchain updates while the repository is quiet.
+  schedule:
+    - cron: '10 15 * * 6'
 
 permissions:
   contents: read
@@ -52,7 +55,7 @@ jobs:
     needs: test
     # GitHub withholds secrets from fork PRs, so the scan can't authenticate there. Dependabot PRs come from this
     # repository and use the Dependabot copy of SONAR_TOKEN.
-    if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
