@@ -53,9 +53,12 @@ jobs:
   sonarqube:
     name: SonarQube Cloud
     needs: test
-    # GitHub withholds secrets from fork PRs, so the scan can't authenticate there. Dependabot PRs come from this
-    # repository and use the Dependabot copy of SONAR_TOKEN.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    # GitHub withholds secrets from fork PRs, so the scan can't authenticate there. Dependabot's updates don't get the
+    # token on purpose: this job installs and runs the packages they update, before review. This workflow also runs on
+    # pushes to every branch, so skip Dependabot's branches as well as its PRs. The test job still runs for all of them.
+    if: >-
+      ${{ (github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/dependabot/')) ||
+      (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -82,5 +85,5 @@ jobs:
       - run: uv run --locked --no-build --group dev coverage xml
       - uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9  # v8.3.0
         env:
-          # A repository + Dependabot secret; Dependabot runs cannot read environment secrets.
+          # A repository secret only; do not add it as a Dependabot secret (see the job's condition).
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}  # zizmor: ignore[secrets-outside-env]
