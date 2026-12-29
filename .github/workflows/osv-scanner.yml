@@ -50,8 +50,7 @@ jobs:
 
   # osv-scanner-reusable-pr.yml writes the base scan to an untracked old-results.json and then runs
   # `git checkout -f` on the PR, so a PR that commits its own old-results.json replaces the baseline and hides
-  # the vulnerabilities it adds. This job fails on such files. It doesn't use `needs:` on scan-pr (a skipped
-  # required check counts as passing); make both checks required instead.
+  # the vulnerabilities it adds. This job fails on such files.
   guard-osv-results:
     name: Guard OSV result files
     if: ${{ github.event_name == 'pull_request' }}
